@@ -36,17 +36,39 @@ const {
 const { parseId } =
     require('../utils/id.util')
 
+const fileGateway = require('../services/fileGateway.service')
+const { storePhoto } = require('../utils/photoUpload.util')
+const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
+
 /**
- * Hapus SEMUA file yang multer sudah tulis ke disk untuk request ini
- * (upload.any() -- bisa nol, satu, atau beberapa file foto sekaligus).
- * Dipanggil di setiap exit path gagal, persis alasan yang sama dengan
- * fs.unlinkSync(req.file.path) versi lama: /uploads disajikan tanpa
- * autentikasi, jadi berkas yang tidak dihapus di sini bisa dibaca siapa
- * pun tanpa token.
+ * Resolve gateway id (kolom legacy photo_url DAN field PHOTO di dalam
+ * field_values) jadi URL yang bisa langsung dipakai client, satu batch
+ * request ke file gateway buat semua baris sekaligus -- bukan per
+ * baris/per field, supaya daftar activity yang banyak field foto tidak
+ * jadi N+1 request ke gateway. Dipakai create/getAll/getByVisit.
  */
-const hapusSemuaFile = (req) => {
-    for (const file of req.files || []) {
-        fs.unlinkSync(file.path)
+async function resolveVisitActivityPhotos(rows) {
+    const photoDefIdsUntuk = (row) =>
+        (row.Activity?.FieldDefinitions || [])
+            .filter(d => d.field_type === 'PHOTO')
+            .map(d => d.id)
+
+    const semuaId = []
+    for (const row of rows) {
+        semuaId.push(row.photo_url)
+        const fv = row.field_values
+        for (const defId of photoDefIdsUntuk(row)) semuaId.push(fv[defId])
+    }
+
+    const linkMap = await fileGateway.resolveLinks(collectGatewayIds(semuaId))
+
+    for (const row of rows) {
+        row.photo_url = applyResolvedLink(row.photo_url, linkMap)
+        const fv = { ...row.field_values }
+        for (const defId of photoDefIdsUntuk(row)) {
+            if (fv[defId] !== undefined) fv[defId] = applyResolvedLink(fv[defId], linkMap)
+        }
+        row.field_values = fv
     }
 }
 
@@ -57,7 +79,7 @@ const hapusSemuaFile = (req) => {
  * sekarang field activity dibaca dari database (activity_field_definitions),
  * jadi activity baru tidak perlu deploy ulang.
  *
- * @returns {{error: string}|{fieldValues: object}}
+ * @returns {{error: string}|{fieldValues: object, photoUploads: {fieldId: number, file: object}[]}}
  */
 const SUMBER_FOTO_VALID = ['CAMERA', 'GALLERY']
 
@@ -74,6 +96,7 @@ const validateDanSusunFieldValues = (fieldDefs, body, files) => {
     }
 
     const fieldValues = {}
+    const photoUploads = []
 
     for (const def of fieldDefs) {
 
@@ -88,7 +111,12 @@ const validateDanSusunFieldValues = (fieldDefs, body, files) => {
                 continue
             }
 
-            fieldValues[def.id] = `/uploads/${file.filename}`
+            // Upload sungguhan (storePhoto, bisa gagal/butuh I/O) BUKAN
+            // tugas fungsi murni ini -- cuma dicatat di sini, dieksekusi
+            // controller SETELAH seluruh validasi lolos, supaya field
+            // lain yang gagal validasi tidak menyebabkan upload yang
+            // sudah kepalang jalan jadi sia-sia/yatim.
+            photoUploads.push({ fieldId: def.id, file })
 
             // Opsional -- kamera langsung vs pilih dari galeri, dikirim
             // klien lewat key terpisah di JSON `values` yang sama
@@ -139,7 +167,7 @@ const validateDanSusunFieldValues = (fieldDefs, body, files) => {
 
     }
 
-    return { fieldValues }
+    return { fieldValues, photoUploads }
 
 }
 
@@ -149,6 +177,14 @@ const validateDanSusunFieldValues = (fieldDefs, body, files) => {
 
 exports.create = async (req, res) => {
 
+    // Foto yang SUDAH kepalang tersimpan (gateway atau jalan darurat
+    // disk) lewat loop storePhoto di bawah -- dilacak di sini supaya,
+    // kalau VisitActivity.create gagal SETELAH satu atau lebih foto
+    // berhasil disimpan (mis. client_ref kalah race unique constraint,
+    // lihat komentar di dekat catch), SEMUANYA bisa dibersihkan, bukan
+    // cuma yang pertama.
+    const fotoTersimpan = []
+
     try {
 
         const files = req.files || []
@@ -156,46 +192,33 @@ exports.create = async (req, res) => {
         const visitId = parseId(req.body.visit_id)
 
         if (visitId === null) {
-            // Multer sudah menulis berkasnya ke disk sebelum handler ini
-            // sempat memeriksa apa pun. /uploads disajikan tanpa
-            // autentikasi (lihat tests/README.md), jadi berkas yang tidak
-            // dihapus di sini menjadi bisa dibaca siapa pun tanpa token --
-            // penolakan yang tidak membersihkan dirinya sendiri sama saja
-            // dengan menerima uploadnya.
-            hapusSemuaFile(req)
+            // memoryStorage -- tidak ada apa pun di disk/gateway yang
+            // perlu dibersihkan di jalur ini, file cuma buffer di
+            // memori, hilang begitu request selesai.
             return sendError(res, 400, 'Id kunjungan tidak valid.')
         }
 
         const visit = await Visit.findByPk(visitId)
 
         if (!visit) {
-            // Sama seperti di atas -- kunjungan tidak ditemukan tidak
-            // boleh meninggalkan berkas yang sudah terlanjur ditulis
-            // multer sebelum baris ini dievaluasi.
-            hapusSemuaFile(req)
             return sendError(res, 404, 'Kunjungan tidak ditemukan.')
         }
 
         // Personal, sama seperti checkIn -- SPG mencatat activity
         // kunjungannya sendiri, bukan milik orang lain.
         if (visit.user_id !== req.user.id) {
-            // Sama seperti di atas -- penolakan kepemilikan bukan alasan
-            // untuk membiarkan berkas yang sudah tertulis ke disk.
-            hapusSemuaFile(req)
             return sendError(res, 403, 'Kunjungan ini bukan milik Anda.')
         }
 
         const activityId = parseId(req.body.activity_id)
 
         if (activityId === null) {
-            hapusSemuaFile(req)
             return sendError(res, 400, 'Id tipe activity tidak valid.')
         }
 
         const activityDipilih = await Activity.findByPk(activityId)
 
         if (!activityDipilih) {
-            hapusSemuaFile(req)
             return sendError(res, 400, 'Tipe activity tidak ditemukan.')
         }
 
@@ -213,7 +236,6 @@ exports.create = async (req, res) => {
                 !customer ||
                 customer.channel_id !== activityDipilih.channel_id
             ) {
-                hapusSemuaFile(req)
                 return sendError(
                     res,
                     400,
@@ -246,9 +268,9 @@ exports.create = async (req, res) => {
 
             if (sudahAda) {
                 // Sudah pernah dibuat lewat request client_ref yang sama
-                // -- berkas baru yang baru saja diupload multer di
-                // request KEDUA ini duplikat, tidak dipakai.
-                hapusSemuaFile(req)
+                // -- belum ada foto yang diupload sama sekali di titik
+                // ini (loop storePhoto ada di bawah), jadi tidak ada
+                // yang perlu dibersihkan.
                 return res.json(sudahAda)
             }
 
@@ -262,23 +284,19 @@ exports.create = async (req, res) => {
         const hasilValidasi = validateDanSusunFieldValues(fieldDefs, req.body, files)
 
         if (hasilValidasi.error) {
-            // Sama seperti di atas -- validasi field yang gagal juga
-            // tidak boleh meninggalkan berkas yatim di /uploads.
-            hapusSemuaFile(req)
             return sendError(res, 400, hasilValidasi.error)
         }
 
-        // Berkas yang ter-upload tapi TIDAK cocok dengan field PHOTO mana
-        // pun di activity ini (nama field salah, field sudah dihapus
-        // admin, dst) juga yatim -- bukan cuma yang gagal validasi.
-        const idFotoValid = new Set(
-            fieldDefs.filter(d => d.field_type === 'PHOTO').map(d => `photo_${d.id}`)
-        )
-
-        for (const file of files) {
-            if (!idFotoValid.has(file.fieldname)) {
-                fs.unlinkSync(file.path)
-            }
+        // Upload sungguhan baru terjadi DI SINI, setelah seluruh
+        // validasi (termasuk field lain yang bisa gagal setelah field
+        // PHOTO tervalidasi) sudah lolos -- kalau field lain gagal,
+        // tidak ada foto yang kepalang terupload lalu jadi sia-sia.
+        for (const { fieldId, file } of hasilValidasi.photoUploads) {
+            const tersimpan = await storePhoto(
+                file.buffer, file.originalname, file.mimetype, 'visit-activity'
+            )
+            fotoTersimpan.push(tersimpan)
+            hasilValidasi.fieldValues[fieldId] = tersimpan
         }
 
         // Field eksplisit, bukan spread req.body -- pelajaran yang sama
@@ -303,9 +321,23 @@ exports.create = async (req, res) => {
                 }],
         })
 
+        await resolveVisitActivityPhotos([hasil])
+
         res.json(hasil)
 
     } catch (err) {
+
+        // Kalau VisitActivity.create gagal SETELAH satu atau lebih foto
+        // kepalang tersimpan (mis. dua request client_ref yang sama
+        // nyaris bersamaan lolos dari cek findOne di atas dan baru
+        // ketahuan lewat unique index idx_visit_activities_client_ref di
+        // database), SEMUA foto yang sempat tersimpan di loop di atas
+        // harus ikut dibersihkan -- bukan cuma yang pertama, karena satu
+        // activity bisa punya banyak field PHOTO sekaligus.
+        for (const value of fotoTersimpan) {
+            await hapusFileFoto(value)
+        }
+
         return sendServerError(res, err, 'CREATE VISIT ACTIVITY')
     }
 
@@ -470,8 +502,7 @@ exports.getAll = async (req, res) => {
 
             })
 
-
-
+        await resolveVisitActivityPhotos(data)
 
         res.json(data)
 
@@ -557,6 +588,8 @@ exports.getByVisit =
 
                 })
 
+            await resolveVisitActivityPhotos(data)
+
             res.json(data)
 
         }
@@ -578,23 +611,33 @@ exports.getByVisit =
 // ======================
 
 /**
- * Hapus satu file foto dari disk berdasarkan path relatif yang
- * tersimpan di field_values (mis. "/uploads/abc.jpg"). Diam-diam
- * dilewati kalau filenya sudah tidak ada -- hapus activity TIDAK
- * BOLEH gagal cuma karena file fisiknya sudah hilang duluan.
+ * Hapus satu file foto berdasarkan nilai yang tersimpan di field_values
+ * (atau kolom legacy photo_url) -- dual-path, mengikuti tempat ia
+ * sebetulnya tersimpan: path lokal "/uploads/..." (disk, jalan darurat)
+ * dihapus dari disk seperti sebelumnya; id dari file gateway dihapus
+ * lewat fileGateway.deleteFile. URL eksternal (form lama/legacy) dan
+ * kosong tidak melakukan apa pun. Diam-diam dilewati kalau filenya
+ * sudah tidak ada -- hapus activity TIDAK BOLEH gagal cuma karena file
+ * fisiknya sudah hilang duluan.
  */
-const hapusFileFoto = (urlRelatif) => {
+async function hapusFileFoto(urlRelatif) {
 
-    if (typeof urlRelatif !== 'string' || !urlRelatif.startsWith('/uploads/')) {
-        return
-    }
+    const jenis = classifyPhotoValue(urlRelatif)
 
-    const namaFile = urlRelatif.slice('/uploads/'.length)
+    if (jenis === 'legacy_local') {
 
-    try {
-        fs.unlinkSync(path.join('uploads', namaFile))
-    } catch {
-        // Sudah tidak ada -- bukan error buat alur hapus activity.
+        const namaFile = urlRelatif.slice('/uploads/'.length)
+
+        try {
+            fs.unlinkSync(path.join('uploads', namaFile))
+        } catch {
+            // Sudah tidak ada -- bukan error buat alur hapus activity.
+        }
+
+    } else if (jenis === 'gateway_id') {
+
+        await fileGateway.deleteFile(urlRelatif)
+
     }
 
 }
@@ -656,7 +699,7 @@ exports.remove = async (req, res) => {
 
         for (const def of defs) {
             if (def.field_type === 'PHOTO') {
-                hapusFileFoto(nilai[def.id] ?? nilai[String(def.id)])
+                await hapusFileFoto(nilai[def.id] ?? nilai[String(def.id)])
             }
         }
 

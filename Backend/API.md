@@ -72,6 +72,8 @@ Mount lengkapnya ada di `src/app.js`.
 | GET | `/visit-activities/visit/:id` | |
 | DELETE | `/visit-activities/:id` | |
 
+Field bertipe PHOTO di dalam `field_values` (termasuk kolom legacy `photo_url`) sekarang bisa berisi signed URL *sementara* dari file gateway di semua endpoint GET di atas, sama perilakunya dengan `clock_in_photo_url`/`clock_out_photo_url` di Attendance (lihat catatan di bagian itu) -- jangan disimpan/di-cache di sisi pemanggil.
+
 ## Visit Plan
 
 | Method | Path | Keterangan |

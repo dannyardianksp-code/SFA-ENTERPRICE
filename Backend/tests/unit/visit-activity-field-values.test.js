@@ -20,11 +20,12 @@ describe('validateDanSusunFieldValues', () => {
 
     const fileFoto = (fieldId) => [{ fieldname: `photo_${fieldId}`, filename: 'abc-uji.jpg' }]
 
-    test('PHOTO wajib dengan file: valid, field_values berisi path upload', () => {
+    test('PHOTO wajib dengan file: valid, dicatat di photoUploads (belum diupload)', () => {
         const hasil = validateDanSusunFieldValues([fieldFoto], {}, fileFoto(1))
 
         assert.strictEqual(hasil.error, undefined)
-        assert.strictEqual(hasil.fieldValues[1], '/uploads/abc-uji.jpg')
+        assert.strictEqual(hasil.fieldValues[1], undefined)
+        assert.deepStrictEqual(hasil.photoUploads, [{ fieldId: 1, file: fileFoto(1)[0] }])
     })
 
     test('PHOTO wajib tanpa file: ditolak', () => {
@@ -60,7 +61,8 @@ describe('validateDanSusunFieldValues', () => {
         )
 
         assert.strictEqual(hasil.error, undefined)
-        assert.strictEqual(hasil.fieldValues[1], '/uploads/abc-uji.jpg')
+        assert.strictEqual(hasil.fieldValues[1], undefined)
+        assert.deepStrictEqual(hasil.photoUploads, [{ fieldId: 1, file: fileFoto(1)[0] }])
         assert.strictEqual(hasil.fieldValues['photo_source_1'], 'CAMERA')
     })
 
@@ -71,6 +73,8 @@ describe('validateDanSusunFieldValues', () => {
             fileFoto(1)
         )
 
+        assert.strictEqual(hasil.fieldValues[1], undefined)
+        assert.deepStrictEqual(hasil.photoUploads, [{ fieldId: 1, file: fileFoto(1)[0] }])
         assert.strictEqual(hasil.fieldValues['photo_source_1'], 'GALLERY')
     })
 
@@ -221,8 +225,8 @@ describe('validateDanSusunFieldValues', () => {
             3: 'Produk X',
             4: 5,
             5: '2026-01-01',
-            1: '/uploads/abc-uji.jpg',
         })
+        assert.deepStrictEqual(hasil.photoUploads, [{ fieldId: 1, file: fileFoto(1)[0] }])
     })
 
 })
