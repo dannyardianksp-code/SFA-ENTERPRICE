@@ -1,4 +1,5 @@
 const fs = require('fs')
+const path = require('path')
 const { Op } = require('sequelize')
 const Attendance = require('../models/attendance.model')
 const User = require('../models/user.model')
@@ -21,8 +22,38 @@ const {
     buildReportRow,
     summarize,
 } = require('../utils/attendanceReport.util')
+const fileGateway = require('../services/fileGateway.service')
+const { storePhoto } = require('../utils/photoUpload.util')
+const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
+
+async function resolveAttendancePhotos(rows) {
+    const ids = collectGatewayIds(rows.flatMap(r => [r.clock_in_photo_url, r.clock_out_photo_url]))
+    const linkMap = await fileGateway.resolveLinks(ids)
+    for (const r of rows) {
+        r.clock_in_photo_url = applyResolvedLink(r.clock_in_photo_url, linkMap)
+        r.clock_out_photo_url = applyResolvedLink(r.clock_out_photo_url, linkMap)
+    }
+}
+
+// Jaring pengaman buat foto yang SUDAH kepalang tersimpan (gateway atau
+// jalan darurat disk) tapi baris attendance-nya gagal/batal tersimpan --
+// baik karena kalah race (affected rows 0) maupun error lain setelah
+// storePhoto jalan. Tanpa ini, foto itu jadi sampah permanen (disk) atau
+// biaya penyimpanan yang tidak perlu (gateway).
+async function hapusFotoOrphan(value) {
+    if (classifyPhotoValue(value) === 'gateway_id') {
+        await fileGateway.deleteFile(value)
+        return
+    }
+    if (classifyPhotoValue(value) === 'legacy_local') {
+        const lokasi = path.join(process.cwd(), value)
+        if (fs.existsSync(lokasi)) fs.unlinkSync(lokasi)
+    }
+}
 
 exports.checkIn = async (req, res) => {
+
+    let fotoBaru
 
     try {
 
@@ -40,7 +71,6 @@ exports.checkIn = async (req, res) => {
         })
 
         if (sudahAda) {
-            if (req.file) fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Anda sudah absen masuk hari ini.')
         }
 
@@ -61,7 +91,6 @@ exports.checkIn = async (req, res) => {
         })
 
         if (belumSelesai) {
-            if (req.file) fs.unlinkSync(req.file.path)
             return sendError(
                 res,
                 409,
@@ -80,14 +109,12 @@ exports.checkIn = async (req, res) => {
         // divalidasi KALAU dikirim, sehingga request tanpa lokasi sama
         // sekali tetap diterima.
         if (latitude === undefined || longitude === undefined || accuracy === undefined) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Lokasi wajib diisi untuk absen masuk.')
         }
 
         const accuracyNum = Number(accuracy)
 
         if (!Number.isFinite(accuracyNum) || accuracyNum <= 0) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Akurasi lokasi tidak valid.')
         }
 
@@ -95,9 +122,10 @@ exports.checkIn = async (req, res) => {
         const lng = parseCoordinate(longitude)
 
         if (!isValidLatitude(lat) || !isValidLongitude(lng)) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Koordinat tidak valid.')
         }
+
+        fotoBaru = await storePhoto(req.file.buffer, req.file.originalname, req.file.mimetype, 'attendance')
 
         const attendance = await Attendance.create({
             user_id: req.user.id,
@@ -106,22 +134,22 @@ exports.checkIn = async (req, res) => {
             clock_in_latitude: latitude ?? null,
             clock_in_longitude: longitude ?? null,
             clock_in_accuracy: accuracyNum,
-            clock_in_photo_url: `/uploads/${req.file.filename}`,
+            clock_in_photo_url: fotoBaru,
         })
+
+        await resolveAttendancePhotos([attendance])
 
         res.json(attendance)
 
     } catch (err) {
 
-        // Kalau ada error database apa pun setelah multer menulis foto
-        // ke disk, berkasnya harus ikut dihapus -- kalau tidak, bocor
-        // permanen jadi berkas yatim di disk. Dihapus di awal blok
-        // catch, terlepas dari jenis errornya.
-        if (req.file) fs.unlinkSync(req.file.path)
+        // Kalau Attendance.create gagal SETELAH fotonya kepalang
+        // tersimpan (mis. dua request checkin nyaris bersamaan lolos
+        // dari cek findOne di atas dan baru ketahuan lewat unique
+        // constraint (user_id, tanggal) di database), fotonya harus
+        // ikut dibersihkan -- kalau tidak, jadi sampah permanen.
+        if (fotoBaru) await hapusFotoOrphan(fotoBaru)
 
-        // Dua request checkin nyaris bersamaan bisa lolos dari cek
-        // findOne di atas (race condition) SEBELUM unique constraint
-        // (user_id, tanggal) di database mencegah baris kedua tercipta.
         if (err.name === 'SequelizeUniqueConstraintError') {
             return sendError(res, 400, 'Anda sudah absen masuk hari ini.')
         }
@@ -132,6 +160,8 @@ exports.checkIn = async (req, res) => {
 }
 
 exports.checkOut = async (req, res) => {
+
+    let fotoBaru
 
     try {
 
@@ -149,7 +179,6 @@ exports.checkOut = async (req, res) => {
         })
 
         if (!attendance) {
-            if (req.file) fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Anda belum absen masuk.')
         }
 
@@ -159,14 +188,12 @@ exports.checkOut = async (req, res) => {
 
         // Sama alasannya dengan checkIn -- lokasi wajib, bukan opsional.
         if (latitude === undefined || longitude === undefined || accuracy === undefined) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Lokasi wajib diisi untuk absen pulang.')
         }
 
         const accuracyNum = Number(accuracy)
 
         if (!Number.isFinite(accuracyNum) || accuracyNum <= 0) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Akurasi lokasi tidak valid.')
         }
 
@@ -174,9 +201,10 @@ exports.checkOut = async (req, res) => {
         const lng = parseCoordinate(longitude)
 
         if (!isValidLatitude(lat) || !isValidLongitude(lng)) {
-            fs.unlinkSync(req.file.path)
             return sendError(res, 400, 'Koordinat tidak valid.')
         }
+
+        fotoBaru = await storePhoto(req.file.buffer, req.file.originalname, req.file.mimetype, 'attendance')
 
         const [jumlahTerupdate] = await Attendance.update(
             {
@@ -184,7 +212,7 @@ exports.checkOut = async (req, res) => {
                 clock_out_latitude: latitude ?? null,
                 clock_out_longitude: longitude ?? null,
                 clock_out_accuracy: accuracyNum,
-                clock_out_photo_url: `/uploads/${req.file.filename}`,
+                clock_out_photo_url: fotoBaru,
             },
             {
                 where: {
@@ -203,20 +231,22 @@ exports.checkOut = async (req, res) => {
         )
 
         if (jumlahTerupdate === 0) {
-            fs.unlinkSync(req.file.path)
+            // Kalah race melawan request checkout lain -- foto yang
+            // baru saja kepalang tersimpan jadi yatim, tidak dirujuk
+            // baris mana pun. Harus ikut dibersihkan.
+            await hapusFotoOrphan(fotoBaru)
             return sendError(res, 400, 'Anda sudah absen pulang hari ini.')
         }
 
         const hasil = await Attendance.findByPk(attendance.id)
 
+        await resolveAttendancePhotos([hasil])
+
         res.json(hasil)
 
     } catch (err) {
 
-        // Kalau ada error database apa pun setelah multer menulis foto
-        // ke disk, berkasnya harus ikut dihapus -- kalau tidak, bocor
-        // permanen jadi berkas yatim di disk.
-        if (req.file) fs.unlinkSync(req.file.path)
+        if (fotoBaru) await hapusFotoOrphan(fotoBaru)
 
         return sendServerError(res, err, 'ATTENDANCE CHECKOUT')
     }
@@ -245,6 +275,8 @@ exports.getToday = async (req, res) => {
             },
             order: [['tanggal', 'ASC']],
         })
+
+        await resolveAttendancePhotos([today, staleUnresolved].filter(Boolean))
 
         res.json({ today, staleUnresolved })
 
@@ -291,6 +323,8 @@ exports.getAll = async (req, res) => {
             include: [{ model: User, attributes: ['id', 'name', 'area_id'] }],
             order: [['tanggal', 'DESC']],
         })
+
+        await resolveAttendancePhotos(data)
 
         res.json(data)
 
@@ -359,6 +393,8 @@ exports.getReport = async (req, res) => {
             where,
             order: [['tanggal', 'DESC']],
         })
+
+        await resolveAttendancePhotos(data)
 
         if (data.length === 0) {
             return res.json({ summary: { hadir: 0, belum_pulang: 0 }, rows: [] })

@@ -91,6 +91,8 @@ Mount lengkapnya ada di `src/app.js`.
 | GET | `/attendances/report` | **Laporan "matang"** -- tanggal/jam sudah diformat di zona waktu pegawai (WIB/WITA/WIT), status dihitung, ada rekap. Query opsional: `?mine=1`, `?from=&to=` (YYYY-MM-DD), `?area_id=`, `?user_id=`, `?role=` (satu/lebih dipisah koma, mis. `MD,SPG`). Balas `{ summary: { hadir, belum_pulang }, rows: [...] }`. |
 | GET | `/attendances` | Baris mentah, subtree-wide. `?mine=1`, `?from=&to=`. |
 
+`clock_in_photo_url`/`clock_out_photo_url` di semua endpoint GET di atas sekarang bisa berisi signed URL *sementara* dari file gateway (hasil resolve di backend), bukan cuma path `/uploads/...` seperti dulu -- jangan disimpan/di-cache di sisi pemanggil, karena bisa kedaluwarsa. Kalau butuh link yang masih berlaku, `refetch` endpoint yang sama untuk dapat link baru.
+
 ## User
 
 | Method | Path | Keterangan |
