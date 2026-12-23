@@ -13,22 +13,22 @@ async function uploadFile(buffer, originalName, mimeType, category) {
   form.append('category', category)
   form.append('file', new Blob([buffer], { type: mimeType }), originalName)
 
-  let res
+  let json
   try {
-    res = await fetch(`${baseUrl()}/v1/files`, {
+    const res = await fetch(`${baseUrl()}/v1/files`, {
       method: 'POST',
       headers: { 'X-Api-Key': apiKey() },
       body: form,
     })
+    if (!res.ok) {
+      throw new FileGatewayError(`upload gagal: status ${res.status}`)
+    }
+    json = await res.json()
   } catch (err) {
+    if (err instanceof FileGatewayError) throw err
     throw new FileGatewayError(`upload gagal: ${err.message}`)
   }
 
-  if (!res.ok) {
-    throw new FileGatewayError(`upload gagal: status ${res.status}`)
-  }
-
-  const json = await res.json()
   return { id: json.id }
 }
 

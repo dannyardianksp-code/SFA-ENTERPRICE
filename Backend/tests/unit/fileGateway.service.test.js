@@ -33,6 +33,18 @@ describe('fileGateway.service', () => {
     await assert.rejects(() => uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance'), FileGatewayError)
   })
 
+  test('uploadFile: 2xx dengan body bukan JSON → FileGatewayError, bukan SyntaxError', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    const { uploadFile, FileGatewayError } = require('../../src/services/fileGateway.service')
+
+    t.mock.method(globalThis, 'fetch', async () => new Response('<html>bad gateway</html>', { status: 200 }))
+    await assert.rejects(
+      () => uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance'),
+      (err) => err instanceof FileGatewayError
+    )
+  })
+
   test('resolveLinks: ids kosong → Map kosong tanpa memanggil fetch', async (t) => {
     process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
     process.env.FILE_GATEWAY_API_KEY = 'sk_test'
