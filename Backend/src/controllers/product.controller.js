@@ -6,21 +6,43 @@ const Product =
 const path = require('path')
 
 const { sendServerError } = require('../utils/response.util')
+const fileGateway = require('../services/fileGateway.service')
+const { storePhoto } = require('../utils/photoUpload.util')
+const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
 
-// Hapus berkas foto lama dari disk kalau memang milik server ini
-// (path lokal "/uploads/..."), bukan URL eksternal atau kosong.
-// Dipanggil setelah baris database sudah aman ter-update/terhapus --
-// kalau berkasnya sudah tidak ada (mis. dihapus manual), diam saja.
-const hapusFotoLama = (photoUrl) => {
+// Hapus foto lama -- dual-path, mengikuti tempat ia sebetulnya
+// tersimpan: path lokal "/uploads/..." (disk, jalan darurat) dihapus
+// dari disk seperti sebelumnya; id dari file gateway dihapus lewat
+// fileGateway.deleteFile. URL eksternal (form lama/legacy) dan kosong
+// tidak melakukan apa pun. Dipanggil juga sebagai jaring pengaman buat
+// foto yang SUDAH kepalang tersimpan (lihat create/update) tapi baris
+// produknya gagal ter-create/ter-update -- tanpa ini foto itu jadi
+// sampah permanen (disk) atau biaya penyimpanan yang tidak perlu
+// (gateway).
+async function hapusFotoLama(photoUrl) {
 
-    if (!photoUrl || !photoUrl.startsWith('/uploads/')) return
+    const jenis = classifyPhotoValue(photoUrl)
 
-    const filePath = path.join(
-        __dirname, '..', '..', 'uploads', photoUrl.replace('/uploads/', '')
-    )
+    if (jenis === 'legacy_local') {
 
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+        const filePath = path.join(
+            __dirname, '..', '..', 'uploads', photoUrl.replace('/uploads/', '')
+        )
 
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+
+    } else if (jenis === 'gateway_id') {
+
+        await fileGateway.deleteFile(photoUrl)
+
+    }
+
+}
+
+async function resolveProductPhotos(rows) {
+    const ids = collectGatewayIds(rows.map(r => r.photo_url))
+    const linkMap = await fileGateway.resolveLinks(ids)
+    for (const r of rows) r.photo_url = applyResolvedLink(r.photo_url, linkMap)
 }
 
 // GET ALL
@@ -32,6 +54,8 @@ exports.getAll = async (req, res) => {
             await Product.findAll({
                 order: [['id', 'DESC']]
             })
+
+        await resolveProductPhotos(data)
 
         res.json(data)
 
@@ -46,7 +70,16 @@ exports.getAll = async (req, res) => {
 // CREATE
 exports.create = async (req, res) => {
 
+    let fotoBaru
+
     try {
+
+        // Foto ter-upload menang atas photo_url string (form
+        // lama/legacy) -- sama pola dengan visitActivity/attendance:
+        // req.file duluan, baru fallback ke body.
+        const photoUrl = req.file
+            ? (fotoBaru = await storePhoto(req.file.buffer, req.file.originalname, req.file.mimetype, 'product'))
+            : (req.body.photo_url || null)
 
         // Field eksplisit, bukan Product.create(req.body) -- spread
         // body langsung ke model membiarkan klien menulis kolom mana
@@ -61,23 +94,18 @@ exports.create = async (req, res) => {
                 is_active: req.body.is_active,
                 category: req.body.category,
                 item_group: req.body.item_group,
-                // Foto ter-upload menang atas photo_url string (form
-                // lama/legacy) -- sama pola dengan visitActivity/
-                // attendance: req.file duluan, baru fallback ke body.
-                photo_url: req.file
-                    ? `/uploads/${req.file.filename}`
-                    : (req.body.photo_url || null),
+                photo_url: photoUrl,
             })
 
         res.json(data)
 
     } catch (err) {
 
-        // Multer sudah menulis berkasnya ke disk sebelum handler ini
-        // sempat jalan -- kalau create gagal (mis. code duplikat),
-        // berkasnya harus ikut dihapus, bukan jadi yatim di /uploads
-        // yang disajikan tanpa autentikasi.
-        if (req.file) fs.unlinkSync(req.file.path)
+        // storePhoto sudah menyimpan berkasnya (gateway atau jalan
+        // darurat disk) sebelum Product.create sempat jalan -- kalau
+        // create gagal (mis. code duplikat), berkasnya harus ikut
+        // dihapus, bukan jadi yatim permanen.
+        if (fotoBaru) await hapusFotoLama(fotoBaru)
 
         return sendServerError(res, err, 'CREATE PRODUCT')
 
@@ -88,6 +116,8 @@ exports.create = async (req, res) => {
 // UPDATE
 exports.update = async (req, res) => {
 
+    let fotoBaru
+
     try {
 
         // Diambil DULU (sebelum update) supaya tahu foto lama mana yang
@@ -95,6 +125,14 @@ exports.update = async (req, res) => {
         const sebelum = req.file
             ? await Product.findByPk(req.params.id, { attributes: ['photo_url'] })
             : null
+
+        // Tidak upload foto baru -> photo_url tetap dari body
+        // (undefined kalau field ini memang tidak dikirim, dan
+        // Sequelize membuang key undefined -- kolom lama tidak
+        // tersentuh, bukan diam-diam dikosongkan).
+        const photoUrl = req.file
+            ? (fotoBaru = await storePhoto(req.file.buffer, req.file.originalname, req.file.mimetype, 'product'))
+            : req.body.photo_url
 
         await Product.update(
             {
@@ -105,13 +143,7 @@ exports.update = async (req, res) => {
                 is_active: req.body.is_active,
                 category: req.body.category,
                 item_group: req.body.item_group,
-                // Tidak upload foto baru -> photo_url tetap dari body
-                // (undefined kalau field ini memang tidak dikirim, dan
-                // Sequelize membuang key undefined -- kolom lama tidak
-                // tersentuh, bukan diam-diam dikosongkan).
-                photo_url: req.file
-                    ? `/uploads/${req.file.filename}`
-                    : req.body.photo_url,
+                photo_url: photoUrl,
             },
             {
                 where: {
@@ -122,8 +154,9 @@ exports.update = async (req, res) => {
 
         // Foto lama diganti foto baru -- berkas lamanya sudah tidak
         // direferensikan baris mana pun, jadi hapus supaya tidak
-        // menumpuk yatim di /uploads (disajikan tanpa autentikasi).
-        if (sebelum?.photo_url) hapusFotoLama(sebelum.photo_url)
+        // menumpuk yatim di /uploads (disajikan tanpa autentikasi) atau
+        // nyangkut di file gateway.
+        if (sebelum?.photo_url) await hapusFotoLama(sebelum.photo_url)
 
         res.json({
             message: 'Produk berhasil diperbarui.'
@@ -131,7 +164,12 @@ exports.update = async (req, res) => {
 
     } catch (err) {
 
-        if (req.file) fs.unlinkSync(req.file.path)
+        // storePhoto sudah menyimpan berkas foto BARU sebelum
+        // Product.update sempat jalan -- kalau update gagal (mis. code
+        // duplikat), berkas itu harus ikut dihapus, bukan jadi yatim
+        // permanen. Ini TIDAK menyentuh foto LAMA (`sebelum`) -- baris
+        // produknya tidak berubah, jadi foto lamanya tetap sah dirujuk.
+        if (fotoBaru) await hapusFotoLama(fotoBaru)
 
         return sendServerError(res, err, 'UPDATE PRODUCT')
 
@@ -154,7 +192,7 @@ exports.remove = async (req, res) => {
             }
         })
 
-        if (produk?.photo_url) hapusFotoLama(produk.photo_url)
+        if (produk?.photo_url) await hapusFotoLama(produk.photo_url)
 
         res.json({
             message: 'Produk berhasil dihapus.'

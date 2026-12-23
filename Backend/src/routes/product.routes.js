@@ -1,7 +1,7 @@
 const router = require('express').Router()
 const controller = require('../controllers/product.controller')
 const auth = require('../middleware/auth.middleware')
-const upload = require('../middleware/upload.middleware')
+const uploadMemory = require('../middleware/uploadMemory.middleware')
 const { sendError } = require('../utils/response.util')
 const { USER_MANAGER_ROLES } = require('../utils/access.util')
 
@@ -16,8 +16,8 @@ const hanyaAdmin = (req, res, next) => {
 }
 
 router.get('/', auth, controller.getAll)
-router.post('/', auth, hanyaAdmin, upload.single('photo'), controller.create)
-router.put('/:id', auth, hanyaAdmin, upload.single('photo'), controller.update)
+router.post('/', auth, hanyaAdmin, uploadMemory.single('photo'), controller.create)
+router.put('/:id', auth, hanyaAdmin, uploadMemory.single('photo'), controller.update)
 router.delete('/:id', auth, hanyaAdmin, controller.remove)
 
 module.exports = router

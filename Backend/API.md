@@ -38,9 +38,11 @@ Mount lengkapnya ada di `src/app.js`.
 | Method | Path | Keterangan |
 |---|---|---|
 | GET | `/products` | |
-| POST | `/products` | Admin-only, `multipart/form-data` (field `photo`). |
-| PUT | `/products/:id` | Admin-only, `multipart/form-data`. |
+| POST | `/products` | Admin-only, `multipart/form-data` (field `photo`), atau `photo_url` di body (form lama/legacy) -- file menang kalau keduanya dikirim. |
+| PUT | `/products/:id` | Admin-only, sama aturan foto dengan POST. |
 | DELETE | `/products/:id` | Admin-only. |
+
+`photo_url` di `GET /products` bisa berisi signed URL *sementara* dari file gateway (sama perilakunya dengan `clock_in_photo_url`/`clock_out_photo_url` di Attendance, lihat catatan di bagian itu) -- jangan disimpan/di-cache di sisi pemanggil.
 
 ## Order
 *(fitur lama, belum terhubung ke rancangan Order→SAP)*
