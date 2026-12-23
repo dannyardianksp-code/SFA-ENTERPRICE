@@ -49,4 +49,22 @@ describe('storePhoto', () => {
     assert.ok(fs.existsSync(lokasi))
     fs.unlinkSync(lokasi)
   })
+
+  test('storePhoto: env gateway ADA, uploadFile melempar error BUKAN FileGatewayError -> propagate, tidak fallback disk', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    t.mock.method(fileGateway, 'uploadFile', async () => { throw new Error('bug tak terduga') })
+
+    const uploadsDir = path.join(__dirname, '..', '..', 'uploads')
+    const sebelum = fs.readdirSync(uploadsDir)
+
+    const { storePhoto } = require('../../src/utils/photoUpload.util')
+    await assert.rejects(
+      () => storePhoto(Buffer.from('isi'), 'uji-propagate.jpg', 'image/jpeg', 'attendance'),
+      /bug tak terduga/
+    )
+
+    const sesudah = fs.readdirSync(uploadsDir)
+    assert.deepStrictEqual(sesudah, sebelum)
+  })
 })
