@@ -270,7 +270,12 @@ exports.create = async (req, res) => {
                 // Sudah pernah dibuat lewat request client_ref yang sama
                 // -- belum ada foto yang diupload sama sekali di titik
                 // ini (loop storePhoto ada di bawah), jadi tidak ada
-                // yang perlu dibersihkan.
+                // yang perlu dibersihkan. Tapi baris lama ini TETAP perlu
+                // di-resolve -- kalau tidak, retry client_ref (jalur yang
+                // justru paling sering kena gateway: mobile ngulang
+                // otomatis tiap 30 detik kalau koneksi putus) membalas
+                // field foto berisi gateway id mentah, bukan signed URL.
+                await resolveVisitActivityPhotos([sudahAda])
                 return res.json(sudahAda)
             }
 
