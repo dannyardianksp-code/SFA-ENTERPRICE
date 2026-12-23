@@ -100,6 +100,57 @@ describe('fileGateway.service', () => {
     assert.deepStrictEqual([...hasilStatus.entries()], [['f_1', null], ['f_2', null]])
   })
 
+  test('resolveLinks: > 100 id dipecah per 100 (batas gateway), hasil digabung jadi satu Map', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    const ukuranBatch = []
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      const { ids } = JSON.parse(opts.body)
+      ukuranBatch.push(ids.length)
+      // Meniru gateway sungguhan: tolak request di atas 100 id.
+      if (ids.length > 100) return new Response('too many ids', { status: 400 })
+      return new Response(JSON.stringify({
+        links: ids.map((id) => ({ id, url: `https://obs.test/${id}`, expiresAt: '2026-12-23T12:00:00Z' })),
+        missing: [],
+      }), { status: 200 })
+    })
+
+    const { resolveLinks } = require('../../src/services/fileGateway.service')
+    const ids = Array.from({ length: 250 }, (_, i) => `f_${i}`)
+    const hasil = await resolveLinks(ids)
+
+    assert.deepStrictEqual([...ukuranBatch].sort((a, b) => b - a), [100, 100, 50])
+    assert.ok(hasil instanceof Map)
+    assert.deepStrictEqual([...hasil.keys()], ids)
+    for (const id of ids) assert.strictEqual(hasil.get(id), `https://obs.test/${id}`)
+  })
+
+  test('resolveLinks: satu batch gagal cuma batch itu yang null, batch lain tetap ter-resolve', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    t.mock.method(console, 'warn', () => {})
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      const { ids } = JSON.parse(opts.body)
+      if (ids.includes('f_150')) return new Response('boom', { status: 503 })
+      return new Response(JSON.stringify({
+        links: ids.map((id) => ({ id, url: `https://obs.test/${id}`, expiresAt: '2026-12-23T12:00:00Z' })),
+        missing: [],
+      }), { status: 200 })
+    })
+
+    const { resolveLinks } = require('../../src/services/fileGateway.service')
+    const ids = Array.from({ length: 250 }, (_, i) => `f_${i}`)
+    const hasil = await resolveLinks(ids)
+
+    assert.strictEqual(hasil.size, 250)
+    assert.strictEqual(hasil.get('f_0'), 'https://obs.test/f_0')
+    assert.strictEqual(hasil.get('f_99'), 'https://obs.test/f_99')
+    assert.strictEqual(hasil.get('f_100'), null)
+    assert.strictEqual(hasil.get('f_199'), null)
+    assert.strictEqual(hasil.get('f_200'), 'https://obs.test/f_200')
+    assert.strictEqual(hasil.get('f_249'), 'https://obs.test/f_249')
+  })
+
   test('deleteFile: sukses tidak throw dan memanggil DELETE /v1/files/{id}', async (t) => {
     process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
     process.env.FILE_GATEWAY_API_KEY = 'sk_test'

@@ -32,27 +32,47 @@ async function uploadFile(buffer, originalName, mimeType, category) {
   return { id: json.id }
 }
 
-async function resolveLinks(ids) {
-  const hasil = new Map()
-  if (ids.length === 0) return hasil
+// POST /v1/files/links menolak lebih dari 100 id per panggilan.
+const MAKS_ID_PER_LINKS = 100
+// Berapa batch yang boleh jalan bersamaan -- laporan bulanan bisa
+// ribuan id, jangan sampai satu request kita nembak puluhan request
+// paralel sekaligus ke gateway.
+const MAKS_BATCH_PARALEL = 4
 
-  const gagal = () => {
-    console.warn(`resolveLinks gagal untuk ${ids.length} id, semua dibalas null`)
-    return new Map(ids.map((id) => [id, null]))
-  }
-
-  let urlPerId
+// Resolve SATU batch (<= MAKS_ID_PER_LINKS id). Tidak pernah throw --
+// gagal apa pun (network, non-2xx, body rusak) = semua id DI BATCH INI
+// saja yang null, batch lain tidak ikut terdampak.
+async function resolveSatuBatch(ids) {
   try {
     const res = await fetch(`${baseUrl()}/v1/files/links`, {
       method: 'POST',
       headers: { 'X-Api-Key': apiKey(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
     })
-    if (!res.ok) return gagal()
+    if (!res.ok) throw new Error(`status ${res.status}`)
     const json = await res.json()
-    urlPerId = new Map((json.links || []).map((l) => [l.id, l.url]))
+    return new Map((json.links || []).map((l) => [l.id, l.url]))
   } catch (err) {
-    return gagal()
+    console.warn(`resolveLinks gagal untuk ${ids.length} id, semua dibalas null: ${err.message}`)
+    return new Map()
+  }
+}
+
+async function resolveLinks(ids) {
+  const hasil = new Map()
+  if (ids.length === 0) return hasil
+
+  const batches = []
+  for (let i = 0; i < ids.length; i += MAKS_ID_PER_LINKS) {
+    batches.push(ids.slice(i, i + MAKS_ID_PER_LINKS))
+  }
+
+  const urlPerId = new Map()
+  for (let i = 0; i < batches.length; i += MAKS_BATCH_PARALEL) {
+    const hasilGrup = await Promise.all(batches.slice(i, i + MAKS_BATCH_PARALEL).map(resolveSatuBatch))
+    for (const peta of hasilGrup) {
+      for (const [id, url] of peta) urlPerId.set(id, url)
+    }
   }
 
   for (const id of ids) {
