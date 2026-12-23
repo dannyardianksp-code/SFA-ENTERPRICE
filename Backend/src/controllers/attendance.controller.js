@@ -137,6 +137,12 @@ exports.checkIn = async (req, res) => {
             clock_in_photo_url: fotoBaru,
         })
 
+        // Baris sudah tersimpan dan merujuk foto ini -- mulai sekarang
+        // kegagalan apa pun (mis. resolve di bawah) TIDAK boleh menghapus
+        // fotonya lewat catch, atau baris yang sudah commit jadi menunjuk
+        // file yang sudah dihapus.
+        fotoBaru = undefined
+
         await resolveAttendancePhotos([attendance])
 
         res.json(attendance)
@@ -237,6 +243,10 @@ exports.checkOut = async (req, res) => {
             await hapusFotoOrphan(fotoBaru)
             return sendError(res, 400, 'Anda sudah absen pulang hari ini.')
         }
+
+        // UPDATE sudah commit dan baris merujuk foto ini -- kalau reload
+        // findByPk / resolve di bawah gagal, catch TIDAK boleh menghapusnya.
+        fotoBaru = undefined
 
         const hasil = await Attendance.findByPk(attendance.id)
 

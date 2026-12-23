@@ -296,13 +296,24 @@ exports.create = async (req, res) => {
         // validasi (termasuk field lain yang bisa gagal setelah field
         // PHOTO tervalidasi) sudah lolos -- kalau field lain gagal,
         // tidak ada foto yang kepalang terupload lalu jadi sia-sia.
-        for (const { fieldId, file } of hasilValidasi.photoUploads) {
-            const tersimpan = await storePhoto(
-                file.buffer, file.originalname, file.mimetype, 'visit-activity'
-            )
-            fotoTersimpan.push(tersimpan)
-            hasilValidasi.fieldValues[fieldId] = tersimpan
-        }
+        //
+        // Paralel, bukan satu-satu: beberapa foto x satu round-trip
+        // gateway masing-masing bisa mendekati timeout client mobile
+        // (15 detik). allSettled (bukan Promise.all) supaya SEMUA yang
+        // berhasil tetap tercatat di fotoTersimpan dulu -- kalau ada yang
+        // gagal, catch di bawah masih bisa membersihkan yang sudah
+        // kepalang tersimpan.
+        const { photoUploads } = hasilValidasi
+        const hasilUpload = await Promise.allSettled(photoUploads.map(({ file }) =>
+            storePhoto(file.buffer, file.originalname, file.mimetype, 'visit-activity')
+        ))
+        hasilUpload.forEach((h, i) => {
+            if (h.status !== 'fulfilled') return
+            fotoTersimpan.push(h.value)
+            hasilValidasi.fieldValues[photoUploads[i].fieldId] = h.value
+        })
+        const uploadGagal = hasilUpload.find(h => h.status === 'rejected')
+        if (uploadGagal) throw uploadGagal.reason
 
         // Field eksplisit, bukan spread req.body -- pelajaran yang sama
         // dari POST /api/visit-plans di sub-proyek kebocoran data. Kolom
@@ -314,6 +325,11 @@ exports.create = async (req, res) => {
             field_values: hasilValidasi.fieldValues,
             client_ref: clientRef,
         })
+
+        // Baris sudah commit dan merujuk semua foto ini -- kalau reload
+        // findByPk di bawah gagal (error DB sesaat) atau balik null, catch
+        // TIDAK boleh menghapus foto yang sekarang sah dirujuk baris itu.
+        fotoTersimpan.length = 0
 
         // Dimuat ulang dengan include Activity supaya bentuk responsnya
         // sama dengan getAll/getByVisit -- mobile langsung dapat nama

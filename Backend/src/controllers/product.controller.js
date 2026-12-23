@@ -97,6 +97,10 @@ exports.create = async (req, res) => {
                 photo_url: photoUrl,
             })
 
+        // Baris sudah tersimpan dan merujuk foto ini -- kegagalan apa pun
+        // sesudah titik ini tidak boleh menghapusnya lewat catch.
+        fotoBaru = undefined
+
         res.json(data)
 
     } catch (err) {
@@ -151,6 +155,12 @@ exports.update = async (req, res) => {
                 }
             }
         )
+
+        // UPDATE sudah commit dan baris merujuk foto BARU -- mulai sini
+        // catch tidak boleh menghapusnya. Penting: harus SEBELUM hapus
+        // foto lama di bawah, karena kalau itu gagal (EACCES/EBUSY saat
+        // unlink) catch dulu malah menghapus foto baru yang sudah dirujuk.
+        fotoBaru = undefined
 
         // Foto lama diganti foto baru -- berkas lamanya sudah tidak
         // direferensikan baris mana pun, jadi hapus supaya tidak
