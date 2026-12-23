@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { API_BASE_URL, UPLOADS_ORIGIN } from '@/app/utils/api-config'
+import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
 import { exportToExcel } from '@/app/utils/export-excel'
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
@@ -192,8 +192,8 @@ export default function AttendanceReportPage() {
                 'Longitude Masuk': a.clock_in_longitude ?? '-',
                 'Latitude Pulang': a.clock_out_latitude ?? '-',
                 'Longitude Pulang': a.clock_out_longitude ?? '-',
-                'Foto Masuk': a.clock_in_photo_url ? `${UPLOADS_ORIGIN}${a.clock_in_photo_url}` : '-',
-                'Foto Pulang': a.clock_out_photo_url ? `${UPLOADS_ORIGIN}${a.clock_out_photo_url}` : '-'
+                'Foto Masuk': resolvePhotoUrl(a.clock_in_photo_url) ?? '-',
+                'Foto Pulang': resolvePhotoUrl(a.clock_out_photo_url) ?? '-'
             }
 
         })
@@ -469,9 +469,9 @@ export default function AttendanceReportPage() {
 
                                 <td style={{ padding: 12 }}>
                                     {a.clock_in_photo_url ? (
-                                        <a href={`${UPLOADS_ORIGIN}${a.clock_in_photo_url}`} target="_blank" rel="noopener noreferrer">
+                                        <a href={resolvePhotoUrl(a.clock_in_photo_url) ?? undefined} target="_blank" rel="noopener noreferrer">
                                             <img
-                                                src={`${UPLOADS_ORIGIN}${a.clock_in_photo_url}`}
+                                                src={resolvePhotoUrl(a.clock_in_photo_url) ?? undefined}
                                                 alt="Foto absen masuk"
                                                 style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 8 }}
                                             />
@@ -481,9 +481,9 @@ export default function AttendanceReportPage() {
 
                                 <td style={{ padding: 12 }}>
                                     {a.clock_out_photo_url ? (
-                                        <a href={`${UPLOADS_ORIGIN}${a.clock_out_photo_url}`} target="_blank" rel="noopener noreferrer">
+                                        <a href={resolvePhotoUrl(a.clock_out_photo_url) ?? undefined} target="_blank" rel="noopener noreferrer">
                                             <img
-                                                src={`${UPLOADS_ORIGIN}${a.clock_out_photo_url}`}
+                                                src={resolvePhotoUrl(a.clock_out_photo_url) ?? undefined}
                                                 alt="Foto absen pulang"
                                                 style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 8 }}
                                             />

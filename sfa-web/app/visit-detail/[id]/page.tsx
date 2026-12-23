@@ -10,7 +10,7 @@ import {
     useRouter
 } from 'next/navigation'
 
-import { API_BASE_URL, UPLOADS_ORIGIN } from '@/app/utils/api-config'
+import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
 
 export default function VisitDetailPage() {
 
@@ -323,7 +323,7 @@ export default function VisitDetailPage() {
                                                             </span>
                                                         )}
                                                         <a
-                                                            href={`${UPLOADS_ORIGIN}${nilai}`}
+                                                            href={resolvePhotoUrl(nilai) ?? undefined}
                                                             target="_blank"
                                                             className="text-blue-600 font-semibold text-sm"
                                                         >

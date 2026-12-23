@@ -4,7 +4,7 @@ import {
     useEffect,
     useState
 } from 'react'
-import { API_BASE_URL, UPLOADS_ORIGIN } from '@/app/utils/api-config'
+import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
 
 // Sama persis dengan CategoryKey di mobile
 // (mobile/src/modules/product/utils/group-by-category.ts).
@@ -168,7 +168,7 @@ export default function ProductsPage() {
         })
 
         setPhoto(null)
-        setPhotoPreview(p.photo_url ? `${UPLOADS_ORIGIN}${p.photo_url}` : null)
+        setPhotoPreview(resolvePhotoUrl(p.photo_url))
         setPhotoInputKey((k) => k + 1)
 
     }
@@ -542,7 +542,7 @@ export default function ProductsPage() {
                                         <td className="p-4">
                                             {p.photo_url ? (
                                                 <img
-                                                    src={`${UPLOADS_ORIGIN}${p.photo_url}`}
+                                                    src={resolvePhotoUrl(p.photo_url) ?? undefined}
                                                     alt={p.name}
                                                     className="w-12 h-12 rounded-lg object-cover border"
                                                 />

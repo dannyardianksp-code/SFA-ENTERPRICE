@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { API_BASE_URL, UPLOADS_ORIGIN } from '@/app/utils/api-config'
+import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
 import { exportToExcel } from '@/app/utils/export-excel'
 import MultiSelectFilter from '@/app/components/MultiSelectFilter'
 
@@ -196,13 +196,13 @@ export default function ActivityListPage() {
     const handleExport = () => {
 
         // PHOTO ikut diekspor (dulu difilter keluar) -- value-nya diganti
-        // jadi URL LENGKAP (UPLOADS_ORIGIN + path) supaya exportToExcel
+        // jadi URL LENGKAP (resolvePhotoUrl) supaya exportToExcel
         // bisa mengenalinya sebagai link yang bisa diklik, sama seperti
         // href yang dipakai thumbnail di tabel.
         const semuaBaris = filtered.map((a: any) => ({
             activity: a,
             fields: fieldValuesArray(a).map((f: any) =>
-                f.type === 'PHOTO' ? { ...f, value: `${UPLOADS_ORIGIN}${f.value}` } : f
+                f.type === 'PHOTO' ? { ...f, value: resolvePhotoUrl(f.value) ?? '' } : f
             ),
         }))
 
@@ -490,9 +490,9 @@ export default function ActivityListPage() {
                                                 .filter((f: any) => f.type === 'PHOTO')
                                                 .map((f: any) => (
                                                     <div key={f.label} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
-                                                        <a href={`${UPLOADS_ORIGIN}${f.value}`} target="_blank" rel="noopener noreferrer">
+                                                        <a href={resolvePhotoUrl(f.value) ?? undefined} target="_blank" rel="noopener noreferrer">
                                                             <img
-                                                                src={`${UPLOADS_ORIGIN}${f.value}`}
+                                                                src={resolvePhotoUrl(f.value) ?? undefined}
                                                                 style={{
                                                                     width: 40,
                                                                     height: 40,
