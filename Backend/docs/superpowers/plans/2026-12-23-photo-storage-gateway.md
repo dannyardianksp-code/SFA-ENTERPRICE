@@ -487,7 +487,7 @@ git commit -m "feat: visit-activity pakai file gateway (upload+resolve+delete), 
 - Test: `tests/unit/migrate-photos-to-gateway.test.js`
 
 **Interfaces:**
-- Consumes: `fileGateway.service.js` (`uploadFile`, namespace import), model `Attendance`/`Product`/`VisitActivity`.
+- Consumes: `fileGateway.service.js` (`uploadFile`, namespace import), `photoValue.util.js` (`classifyPhotoValue`, dipakai langsung oleh `scanFieldValuesForLegacyPaths`), model `Attendance`/`Product`/`VisitActivity`.
 - Produces:
   - `function scanFieldValuesForLegacyPaths(fieldValues: object): {key: string, value: string}[]` — pure, scan tiap value STRING di objek yang `classifyPhotoValue(value) === 'legacy_local'`, balikin pasangan key-value (dipakai juga buat kolom `photo_url` legacy top-level visit_activities lewat objek `{photo_url: row.photo_url}` sebagai kasus 1-field).
   - CLI: `node scripts/migrate-photos-to-gateway.js [--dry-run]`.
