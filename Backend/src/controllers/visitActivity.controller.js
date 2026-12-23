@@ -1,6 +1,3 @@
-const fs = require('fs')
-const path = require('path')
-
 const { Op } =
     require('sequelize')
 
@@ -37,8 +34,8 @@ const { parseId } =
     require('../utils/id.util')
 
 const fileGateway = require('../services/fileGateway.service')
-const { storePhoto } = require('../utils/photoUpload.util')
-const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
+const { storePhoto, deleteStoredPhoto } = require('../utils/photoUpload.util')
+const { collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
 
 /**
  * Resolve gateway id (kolom legacy photo_url DAN field PHOTO di dalam
@@ -356,7 +353,7 @@ exports.create = async (req, res) => {
         // harus ikut dibersihkan -- bukan cuma yang pertama, karena satu
         // activity bisa punya banyak field PHOTO sekaligus.
         for (const value of fotoTersimpan) {
-            await hapusFileFoto(value)
+            await deleteStoredPhoto(value)
         }
 
         return sendServerError(res, err, 'CREATE VISIT ACTIVITY')
@@ -632,38 +629,6 @@ exports.getByVisit =
 // ======================
 
 /**
- * Hapus satu file foto berdasarkan nilai yang tersimpan di field_values
- * (atau kolom legacy photo_url) -- dual-path, mengikuti tempat ia
- * sebetulnya tersimpan: path lokal "/uploads/..." (disk, jalan darurat)
- * dihapus dari disk seperti sebelumnya; id dari file gateway dihapus
- * lewat fileGateway.deleteFile. URL eksternal (form lama/legacy) dan
- * kosong tidak melakukan apa pun. Diam-diam dilewati kalau filenya
- * sudah tidak ada -- hapus activity TIDAK BOLEH gagal cuma karena file
- * fisiknya sudah hilang duluan.
- */
-async function hapusFileFoto(urlRelatif) {
-
-    const jenis = classifyPhotoValue(urlRelatif)
-
-    if (jenis === 'legacy_local') {
-
-        const namaFile = urlRelatif.slice('/uploads/'.length)
-
-        try {
-            fs.unlinkSync(path.join('uploads', namaFile))
-        } catch {
-            // Sudah tidak ada -- bukan error buat alur hapus activity.
-        }
-
-    } else if (jenis === 'gateway_id') {
-
-        await fileGateway.deleteFile(urlRelatif)
-
-    }
-
-}
-
-/**
  * Hapus + input ulang, bukan edit in-place -- keputusan produk
  * (AddActivityScreen sudah cukup kompleks: 5 tipe field + foto+lokasi+
  * watermark, duplikasi logika prefill buat semua itu demi jalur koreksi
@@ -720,7 +685,7 @@ exports.remove = async (req, res) => {
 
         for (const def of defs) {
             if (def.field_type === 'PHOTO') {
-                await hapusFileFoto(nilai[def.id] ?? nilai[String(def.id)])
+                await deleteStoredPhoto(nilai[def.id] ?? nilai[String(def.id)])
             }
         }
 

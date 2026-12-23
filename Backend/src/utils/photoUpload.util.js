@@ -1,6 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const fileGateway = require('../services/fileGateway.service')
+const { classifyPhotoValue } = require('./photoValue.util')
 
 function gatewayTerkonfigurasi() {
   return !!process.env.FILE_GATEWAY_BASE_URL && !!process.env.FILE_GATEWAY_API_KEY
@@ -32,6 +33,43 @@ async function storePhoto(buffer, originalName, mimeType, category) {
   }
 }
 
+/**
+ * Hapus foto yang tersimpan, dual-path mengikuti tempat ia sebetulnya
+ * berada: id file gateway -> fileGateway.deleteFile; path lokal
+ * "/uploads/..." (data lama / jalan darurat disk) -> unlink dari folder
+ * uploads/ yang sama dengan simpanKeDisk (cwd-relative, sama dengan
+ * express.static('uploads')). URL eksternal, kosong, atau nilai rusak:
+ * tidak melakukan apa pun.
+ *
+ * TIDAK PERNAH THROW -- dipanggil dari catch block dan dari posisi
+ * setelah commit (hapus foto lama), di mana kegagalan hapus tidak boleh
+ * mengubah hasil operasi utama. File yang memang sudah tidak ada diam
+ * saja; kegagalan lain (EACCES/EBUSY, dst) cuma di-warn.
+ */
+async function deleteStoredPhoto(value) {
+  try {
+    const jenis = classifyPhotoValue(value)
+
+    if (jenis === 'gateway_id') {
+      await fileGateway.deleteFile(value)
+      return
+    }
+
+    if (jenis === 'legacy_local') {
+      try {
+        fs.unlinkSync(path.join('uploads', value.slice('/uploads/'.length)))
+      } catch (err) {
+        if (err.code !== 'ENOENT') {
+          console.warn(`deleteStoredPhoto: gagal hapus ${value}: ${err.message}`)
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`deleteStoredPhoto: gagal hapus ${value}: ${err.message}`)
+  }
+}
+
 module.exports = {
   storePhoto,
+  deleteStoredPhoto,
 }

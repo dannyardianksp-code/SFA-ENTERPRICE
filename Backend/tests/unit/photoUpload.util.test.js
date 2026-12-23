@@ -92,3 +92,58 @@ describe('storePhoto', () => {
     assert.ok(fs.existsSync(path.join(tmp, 'uploads', hasil.replace('/uploads/', ''))))
   })
 })
+
+describe('deleteStoredPhoto', () => {
+  test('gateway id -> fileGateway.deleteFile dipanggil', async (t) => {
+    const del = t.mock.method(fileGateway, 'deleteFile', async () => {})
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    await deleteStoredPhoto('f_abc')
+    assert.strictEqual(del.mock.callCount(), 1)
+    assert.strictEqual(del.mock.calls[0].arguments[0], 'f_abc')
+  })
+
+  test('legacy_local -> file di uploads/ dihapus', async () => {
+    const uploadsDir = path.join(__dirname, '..', '..', 'uploads')
+    fs.mkdirSync(uploadsDir, { recursive: true })
+    const nama = Date.now() + '-uji-delete.jpg'
+    fs.writeFileSync(path.join(uploadsDir, nama), 'x')
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    await deleteStoredPhoto('/uploads/' + nama)
+    assert.ok(!fs.existsSync(path.join(uploadsDir, nama)))
+  })
+
+  test('external / kosong / nilai rusak -> tidak melakukan apa pun, tidak throw', async (t) => {
+    const del = t.mock.method(fileGateway, 'deleteFile', async () => {})
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    for (const v of ['https://x/y.jpg', null, undefined, '', 123, {}]) {
+      await assert.doesNotReject(() => deleteStoredPhoto(v))
+    }
+    assert.strictEqual(del.mock.callCount(), 0)
+  })
+
+  test('file lokal sudah tidak ada -> diam, tidak throw, tidak warn', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {})
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    await assert.doesNotReject(() => deleteStoredPhoto('/uploads/tidak-ada-' + Date.now() + '.jpg'))
+    assert.strictEqual(warn.mock.callCount(), 0)
+  })
+
+  test('unlink gagal selain ENOENT (mis. EACCES/EBUSY) -> tidak throw, cuma warn', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {})
+    t.mock.method(fs, 'unlinkSync', () => {
+      const e = new Error('EBUSY: resource busy or locked')
+      e.code = 'EBUSY'
+      throw e
+    })
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    await assert.doesNotReject(() => deleteStoredPhoto('/uploads/terkunci.jpg'))
+    assert.strictEqual(warn.mock.callCount(), 1)
+  })
+
+  test('deleteFile gateway throw tak terduga -> tetap tidak throw', async (t) => {
+    t.mock.method(console, 'warn', () => {})
+    t.mock.method(fileGateway, 'deleteFile', async () => { throw new Error('bug') })
+    const { deleteStoredPhoto } = require('../../src/utils/photoUpload.util')
+    await assert.doesNotReject(() => deleteStoredPhoto('f_abc'))
+  })
+})

@@ -1,49 +1,19 @@
-const fs = require('fs')
-
 const Product =
     require('../models/product.model')
 
-const path = require('path')
-
 const { sendServerError } = require('../utils/response.util')
 const fileGateway = require('../services/fileGateway.service')
-const { storePhoto } = require('../utils/photoUpload.util')
-const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
-
-// Hapus foto lama -- dual-path, mengikuti tempat ia sebetulnya
-// tersimpan: path lokal "/uploads/..." (disk, jalan darurat) dihapus
-// dari disk seperti sebelumnya; id dari file gateway dihapus lewat
-// fileGateway.deleteFile. URL eksternal (form lama/legacy) dan kosong
-// tidak melakukan apa pun. Dipanggil juga sebagai jaring pengaman buat
-// foto yang SUDAH kepalang tersimpan (lihat create/update) tapi baris
-// produknya gagal ter-create/ter-update -- tanpa ini foto itu jadi
-// sampah permanen (disk) atau biaya penyimpanan yang tidak perlu
-// (gateway).
-async function hapusFotoLama(photoUrl) {
-
-    const jenis = classifyPhotoValue(photoUrl)
-
-    if (jenis === 'legacy_local') {
-
-        const filePath = path.join(
-            __dirname, '..', '..', 'uploads', photoUrl.replace('/uploads/', '')
-        )
-
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
-
-    } else if (jenis === 'gateway_id') {
-
-        await fileGateway.deleteFile(photoUrl)
-
-    }
-
-}
+const { storePhoto, deleteStoredPhoto } = require('../utils/photoUpload.util')
+const { collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
 
 async function resolveProductPhotos(rows) {
     const ids = collectGatewayIds(rows.map(r => r.photo_url))
     const linkMap = await fileGateway.resolveLinks(ids)
     for (const r of rows) r.photo_url = applyResolvedLink(r.photo_url, linkMap)
 }
+
+// Dipakai juga oleh GET /visits/:id/products (visit.controller).
+exports.resolveProductPhotos = resolveProductPhotos
 
 // GET ALL
 exports.getAll = async (req, res) => {
@@ -101,6 +71,10 @@ exports.create = async (req, res) => {
         // sesudah titik ini tidak boleh menghapusnya lewat catch.
         fotoBaru = undefined
 
+        // Sama dengan endpoint tulis lain: balas URL siap pakai, bukan
+        // gateway id mentah.
+        await resolveProductPhotos([data])
+
         res.json(data)
 
     } catch (err) {
@@ -109,7 +83,7 @@ exports.create = async (req, res) => {
         // darurat disk) sebelum Product.create sempat jalan -- kalau
         // create gagal (mis. code duplikat), berkasnya harus ikut
         // dihapus, bukan jadi yatim permanen.
-        if (fotoBaru) await hapusFotoLama(fotoBaru)
+        if (fotoBaru) await deleteStoredPhoto(fotoBaru)
 
         return sendServerError(res, err, 'CREATE PRODUCT')
 
@@ -166,7 +140,7 @@ exports.update = async (req, res) => {
         // direferensikan baris mana pun, jadi hapus supaya tidak
         // menumpuk yatim di /uploads (disajikan tanpa autentikasi) atau
         // nyangkut di file gateway.
-        if (sebelum?.photo_url) await hapusFotoLama(sebelum.photo_url)
+        if (sebelum?.photo_url) await deleteStoredPhoto(sebelum.photo_url)
 
         res.json({
             message: 'Produk berhasil diperbarui.'
@@ -179,7 +153,7 @@ exports.update = async (req, res) => {
         // duplikat), berkas itu harus ikut dihapus, bukan jadi yatim
         // permanen. Ini TIDAK menyentuh foto LAMA (`sebelum`) -- baris
         // produknya tidak berubah, jadi foto lamanya tetap sah dirujuk.
-        if (fotoBaru) await hapusFotoLama(fotoBaru)
+        if (fotoBaru) await deleteStoredPhoto(fotoBaru)
 
         return sendServerError(res, err, 'UPDATE PRODUCT')
 
@@ -202,7 +176,7 @@ exports.remove = async (req, res) => {
             }
         })
 
-        if (produk?.photo_url) await hapusFotoLama(produk.photo_url)
+        if (produk?.photo_url) await deleteStoredPhoto(produk.photo_url)
 
         res.json({
             message: 'Produk berhasil dihapus.'

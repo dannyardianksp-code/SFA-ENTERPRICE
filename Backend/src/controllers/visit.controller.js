@@ -4,6 +4,7 @@ const User = require('../models/user.model')
 const Area = require('../models/area.model')
 const CustomerGroup = require('../models/customerGroup.model')
 const Product = require('../models/product.model')
+const { resolveProductPhotos } = require('./product.controller')
 const { getDistance } = require('geolib')
 const VisitPlan = require('../models/visitPlan.model')
 const VisitActivity = require('../models/visitActivity.model')
@@ -568,6 +569,10 @@ exports.getProducts = async (req, res) => {
         // alih-alih daftar kosong.
         const products =
             visit.Customer?.CustomerGroup?.Products ?? []
+
+        // photo_url bisa berisi gateway id -- di-resolve jadi URL siap
+        // pakai, sama dengan GET /products.
+        await resolveProductPhotos(products)
 
         res.json(products)
 

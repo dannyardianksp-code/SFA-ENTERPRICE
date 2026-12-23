@@ -1,5 +1,3 @@
-const fs = require('fs')
-const path = require('path')
 const { Op } = require('sequelize')
 const Attendance = require('../models/attendance.model')
 const User = require('../models/user.model')
@@ -23,8 +21,8 @@ const {
     summarize,
 } = require('../utils/attendanceReport.util')
 const fileGateway = require('../services/fileGateway.service')
-const { storePhoto } = require('../utils/photoUpload.util')
-const { classifyPhotoValue, collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
+const { storePhoto, deleteStoredPhoto } = require('../utils/photoUpload.util')
+const { collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
 
 async function resolveAttendancePhotos(rows) {
     const ids = collectGatewayIds(rows.flatMap(r => [r.clock_in_photo_url, r.clock_out_photo_url]))
@@ -38,18 +36,9 @@ async function resolveAttendancePhotos(rows) {
 // Jaring pengaman buat foto yang SUDAH kepalang tersimpan (gateway atau
 // jalan darurat disk) tapi baris attendance-nya gagal/batal tersimpan --
 // baik karena kalah race (affected rows 0) maupun error lain setelah
-// storePhoto jalan. Tanpa ini, foto itu jadi sampah permanen (disk) atau
-// biaya penyimpanan yang tidak perlu (gateway).
-async function hapusFotoOrphan(value) {
-    if (classifyPhotoValue(value) === 'gateway_id') {
-        await fileGateway.deleteFile(value)
-        return
-    }
-    if (classifyPhotoValue(value) === 'legacy_local') {
-        const lokasi = path.join(process.cwd(), value)
-        if (fs.existsSync(lokasi)) fs.unlinkSync(lokasi)
-    }
-}
+// storePhoto jalan -- dibersihkan lewat deleteStoredPhoto (tidak pernah
+// throw). Tanpa ini, foto itu jadi sampah permanen (disk) atau biaya
+// penyimpanan yang tidak perlu (gateway).
 
 exports.checkIn = async (req, res) => {
 
@@ -154,7 +143,7 @@ exports.checkIn = async (req, res) => {
         // dari cek findOne di atas dan baru ketahuan lewat unique
         // constraint (user_id, tanggal) di database), fotonya harus
         // ikut dibersihkan -- kalau tidak, jadi sampah permanen.
-        if (fotoBaru) await hapusFotoOrphan(fotoBaru)
+        if (fotoBaru) await deleteStoredPhoto(fotoBaru)
 
         if (err.name === 'SequelizeUniqueConstraintError') {
             return sendError(res, 400, 'Anda sudah absen masuk hari ini.')
@@ -240,7 +229,7 @@ exports.checkOut = async (req, res) => {
             // Kalah race melawan request checkout lain -- foto yang
             // baru saja kepalang tersimpan jadi yatim, tidak dirujuk
             // baris mana pun. Harus ikut dibersihkan.
-            await hapusFotoOrphan(fotoBaru)
+            await deleteStoredPhoto(fotoBaru)
             return sendError(res, 400, 'Anda sudah absen pulang hari ini.')
         }
 
@@ -256,7 +245,7 @@ exports.checkOut = async (req, res) => {
 
     } catch (err) {
 
-        if (fotoBaru) await hapusFotoOrphan(fotoBaru)
+        if (fotoBaru) await deleteStoredPhoto(fotoBaru)
 
         return sendServerError(res, err, 'ATTENDANCE CHECKOUT')
     }
