@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
-import { exportToExcel } from '@/app/utils/export-excel'
+import { exportToExcel, LINK_FOTO_CATATAN } from '@/app/utils/export-excel'
 import MultiSelectFilter from '@/app/components/MultiSelectFilter'
 
 const PAGE_SIZE = 10
@@ -234,7 +234,9 @@ export default function ActivityListPage() {
         exportToExcel(
             `report-activity_${dateFrom}_${dateTo}`,
             'Activity',
-            rows
+            rows,
+            // Link foto = signed URL dari file gateway, kedaluwarsa ~1 jam.
+            { catatanLink: LINK_FOTO_CATATAN }
         )
 
     }

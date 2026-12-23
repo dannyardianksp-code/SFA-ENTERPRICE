@@ -1,5 +1,10 @@
 import ExcelJS from 'exceljs'
 
+// Signed URL foto dari file gateway punya masa berlaku (~1 jam) --
+// link di file Excel hasil export ikut kedaluwarsa.
+export const LINK_FOTO_CATATAN =
+    'Link foto berlaku sekitar 1 jam setelah export, buka segera. Untuk link baru, export ulang dari halaman ini.'
+
 /**
  * Setiap object di `rows` jadi satu baris -- key dari object PERTAMA
  * dipakai sebagai urutan & judul kolom, jadi semua object di `rows`
@@ -11,7 +16,12 @@ export async function exportToExcel(
 
     filename: string,
     sheetName: string,
-    rows: Record<string, string | number | null>[]
+    rows: Record<string, string | number | null>[],
+    opsi: {
+        // Catatan di baris paling atas sheet, cuma ditampilkan kalau
+        // ada sel yang berupa link (mis. link foto yang kedaluwarsa).
+        catatanLink?: string
+    } = {}
 
 ) {
 
@@ -25,6 +35,20 @@ export async function exportToExcel(
     } else {
 
         const kolom = Object.keys(rows[0])
+
+        const adaLink = rows.some((r) =>
+            Object.values(r).some((v) => typeof v === 'string' && /^https?:\/\//.test(v))
+        )
+        const catatan = adaLink ? opsi.catatanLink : undefined
+
+        // Baris catatan (kalau ada) di atas header, jadi header turun ke
+        // baris 2 -- header ditulis manual, bukan lewat `header` di
+        // sheet.columns (yang selalu menulis ke baris 1).
+        if (catatan) {
+            const barisCatatan = sheet.addRow([catatan])
+            barisCatatan.font = { italic: true, color: { argb: 'FFB45309' } }
+            if (kolom.length > 1) sheet.mergeCells(1, 1, 1, kolom.length)
+        }
 
         // Lebar kolom dari ISI DATA juga, bukan cuma panjang judulnya --
         // sebelumnya "Catatan"/"Customer" yang judulnya pendek tapi
@@ -45,20 +69,20 @@ export async function exportToExcel(
             const lebarKonten = Math.max(key.length, ...panjangData)
 
             return {
-                header: key,
                 key,
                 width: Math.min(Math.max(lebarKonten + 2, 12), 45)
             }
 
         })
 
-        sheet.getRow(1).font = { bold: true }
+        const barisHeader = sheet.addRow(kolom)
+        barisHeader.font = { bold: true }
 
         // Dropdown filter bawaan Excel di baris header -- penerima file
         // bisa filter/sort langsung tanpa format ulang sendiri.
         sheet.autoFilter = {
-            from: { row: 1, column: 1 },
-            to: { row: 1, column: kolom.length }
+            from: { row: barisHeader.number, column: 1 },
+            to: { row: barisHeader.number, column: kolom.length }
         }
 
         // Nilai berupa URL (mis. link foto activity) dijadikan hyperlink
