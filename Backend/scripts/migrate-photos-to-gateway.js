@@ -49,6 +49,10 @@ function namaDariPath(urlRelatif) {
     return urlRelatif.slice('/uploads/'.length)
 }
 
+function pesanError(err) {
+    return err.stack || err.message
+}
+
 /**
  * Upload satu file lokal ke gateway dan balikin id barunya.
  * Melempar error kalau baca file atau upload gagal -- pemanggil yang
@@ -63,116 +67,167 @@ async function uploadFileLokal(urlRelatif, category) {
 }
 
 /**
- * Migrasi satu baris attendance (clock_in_photo_url / clock_out_photo_url).
+ * Hapus file lokal yang foto-nya SUDAH berhasil dipindah ke gateway dan
+ * SUDAH tersimpan di DB -- kegagalan di sini bukan kegagalan migrasi
+ * (datanya sudah benar), cuma cleanup disk yang gagal, jadi dilog
+ * terpisah dan tidak dianggap baris ini perlu di-retry.
+ */
+function bersihkanFileLokal(sumber, nama, konteks) {
+    try {
+        fs.unlinkSync(path.join('uploads', nama))
+    } catch (err) {
+        console.warn(
+            `[${sumber}] migrasi OK (${konteks}) tapi gagal hapus file lokal uploads/${nama}, perlu cleanup manual: ${pesanError(err)}`
+        )
+    }
+}
+
+/**
+ * Migrasi attendance (clock_in_photo_url / clock_out_photo_url). Dua
+ * kolom foto bisa legacy_local sekaligus di baris yang sama -- upload
+ * tiap kolom independen (gagal satu tidak menggagalkan yang lain), tapi
+ * DB di-update sekali per baris (satu row.save() untuk kolom yang
+ * berhasil), baru file lokal yang berhasil di-unlink.
  */
 async function migrasiAttendance(dryRun) {
     const kolomFoto = ['clock_in_photo_url', 'clock_out_photo_url']
-    const rows = await Attendance.findAll()
+    const rows = await Attendance.findAll({ attributes: ['id', ...kolomFoto] })
 
-    const tugas = []
+    let jumlah = 0
+
     for (const row of rows) {
-        for (const kolom of kolomFoto) {
-            const nilai = row[kolom]
-            if (classifyPhotoValue(nilai) === 'legacy_local') {
-                tugas.push({ row, kolom, nilai })
+        const kolomLegacy = kolomFoto.filter((kolom) => classifyPhotoValue(row[kolom]) === 'legacy_local')
+        jumlah += kolomLegacy.length
+
+        if (dryRun || kolomLegacy.length === 0) continue
+
+        const berhasil = []
+        for (const kolom of kolomLegacy) {
+            const nilaiAsli = row[kolom]
+            try {
+                const { id, nama } = await uploadFileLokal(nilaiAsli, 'attendance')
+                row[kolom] = id
+                berhasil.push({ kolom, nama })
+            } catch (err) {
+                console.warn(`[attendance] gagal migrasi id=${row.id} kolom=${kolom} (${nilaiAsli}): ${pesanError(err)}`)
             }
         }
-    }
 
-    if (dryRun) return tugas.length
+        if (berhasil.length === 0) continue
 
-    for (const { row, kolom, nilai } of tugas) {
         try {
-            const { id, nama } = await uploadFileLokal(nilai, 'attendance')
-            row[kolom] = id
             await row.save()
-            fs.unlinkSync(path.join('uploads', nama))
         } catch (err) {
-            console.warn(`[attendance] gagal migrasi id=${row.id} kolom=${kolom} (${nilai}): ${err.message}`)
+            console.warn(`[attendance] upload sukses tapi gagal simpan DB utk id=${row.id}: ${pesanError(err)}`)
+            continue
+        }
+
+        for (const { kolom, nama } of berhasil) {
+            bersihkanFileLokal('attendance', nama, `id=${row.id} kolom=${kolom}`)
         }
     }
 
-    return tugas.length
+    return jumlah
 }
 
 /**
  * Migrasi satu baris product (photo_url).
  */
 async function migrasiProduct(dryRun) {
-    const rows = await Product.findAll()
+    const rows = await Product.findAll({ attributes: ['id', 'photo_url'] })
 
     const tugas = rows.filter((row) => classifyPhotoValue(row.photo_url) === 'legacy_local')
 
     if (dryRun) return tugas.length
 
     for (const row of tugas) {
+        const nilaiAsli = row.photo_url
+        let hasilUpload
+
         try {
-            const { id, nama } = await uploadFileLokal(row.photo_url, 'product')
-            row.photo_url = id
+            hasilUpload = await uploadFileLokal(nilaiAsli, 'product')
+            row.photo_url = hasilUpload.id
             await row.save()
-            fs.unlinkSync(path.join('uploads', nama))
         } catch (err) {
-            console.warn(`[product] gagal migrasi id=${row.id} (${row.photo_url}): ${err.message}`)
+            console.warn(`[product] gagal migrasi id=${row.id} (${nilaiAsli}): ${pesanError(err)}`)
+            continue
         }
+
+        bersihkanFileLokal('product', hasilUpload.nama, `id=${row.id}`)
     }
 
     return tugas.length
 }
 
 /**
- * Migrasi visit_activities.photo_url (kolom legacy top-level).
+ * Migrasi visit_activities: kolom legacy top-level `photo_url` DAN JSON
+ * `field_values` (sekaligus, satu kali query) -- satu baris bisa punya
+ * beberapa foto legacy di kedua tempat itu bersamaan, jadi upload tiap
+ * foto independen lalu DB di-update sekali per baris (satu row.save()
+ * mencakup photo_url + seluruh key field_values yang berhasil), baru
+ * file lokal yang berhasil di-unlink.
  */
-async function migrasiVisitActivityPhotoUrl(dryRun) {
-    const rows = await VisitActivity.findAll()
+async function migrasiVisitActivity(dryRun) {
+    const rows = await VisitActivity.findAll({ attributes: ['id', 'photo_url', 'field_values'] })
 
-    const tugas = rows.filter((row) => classifyPhotoValue(row.photo_url) === 'legacy_local')
+    let jumlahPhotoUrl = 0
+    let jumlahFieldValues = 0
 
-    if (dryRun) return tugas.length
-
-    for (const row of tugas) {
-        try {
-            const { id, nama } = await uploadFileLokal(row.photo_url, 'visit-activity')
-            row.photo_url = id
-            await row.save()
-            fs.unlinkSync(path.join('uploads', nama))
-        } catch (err) {
-            console.warn(`[visit-activity.photo_url] gagal migrasi id=${row.id} (${row.photo_url}): ${err.message}`)
-        }
-    }
-
-    return tugas.length
-}
-
-/**
- * Migrasi visit_activities.field_values (JSON, key per field_definition id).
- */
-async function migrasiVisitActivityFieldValues(dryRun) {
-    const rows = await VisitActivity.findAll()
-
-    const tugas = []
     for (const row of rows) {
-        const ditemukan = scanFieldValuesForLegacyPaths(row.field_values || {})
-        for (const pasangan of ditemukan) {
-            tugas.push({ row, ...pasangan })
+        const tugasBaris = []
+
+        if (classifyPhotoValue(row.photo_url) === 'legacy_local') {
+            tugasBaris.push({ jenis: 'photo_url', nilaiAsli: row.photo_url })
+            jumlahPhotoUrl += 1
         }
-    }
 
-    if (dryRun) return tugas.length
+        const fieldValueLegacy = scanFieldValuesForLegacyPaths(row.field_values || {})
+        for (const { key, value } of fieldValueLegacy) {
+            tugasBaris.push({ jenis: 'field_values', key, nilaiAsli: value })
+        }
+        jumlahFieldValues += fieldValueLegacy.length
 
-    for (const { row, key, value } of tugas) {
+        if (dryRun || tugasBaris.length === 0) continue
+
+        const berhasil = []
+        let fieldValuesBaru = null
+
+        for (const tugas of tugasBaris) {
+            try {
+                const { id, nama } = await uploadFileLokal(tugas.nilaiAsli, 'visit-activity')
+
+                if (tugas.jenis === 'photo_url') {
+                    row.photo_url = id
+                } else {
+                    if (fieldValuesBaru === null) fieldValuesBaru = { ...row.field_values }
+                    fieldValuesBaru[tugas.key] = id
+                }
+
+                berhasil.push({ ...tugas, nama })
+            } catch (err) {
+                const label = tugas.jenis === 'photo_url' ? 'photo_url' : `field_values key=${tugas.key}`
+                console.warn(`[visit-activity] gagal migrasi id=${row.id} ${label} (${tugas.nilaiAsli}): ${pesanError(err)}`)
+            }
+        }
+
+        if (berhasil.length === 0) continue
+
+        if (fieldValuesBaru !== null) row.field_values = fieldValuesBaru
+
         try {
-            const { id, nama } = await uploadFileLokal(value, 'visit-activity')
-            const fv = { ...row.field_values }
-            fv[key] = id
-            row.field_values = fv
             await row.save()
-            fs.unlinkSync(path.join('uploads', nama))
         } catch (err) {
-            console.warn(`[visit-activity.field_values] gagal migrasi id=${row.id} key=${key} (${value}): ${err.message}`)
+            console.warn(`[visit-activity] upload sukses tapi gagal simpan DB utk id=${row.id}: ${pesanError(err)}`)
+            continue
+        }
+
+        for (const item of berhasil) {
+            const konteks = item.jenis === 'photo_url' ? `id=${row.id} photo_url` : `id=${row.id} field_values key=${item.key}`
+            bersihkanFileLokal('visit-activity', item.nama, konteks)
         }
     }
 
-    return tugas.length
+    return { jumlahPhotoUrl, jumlahFieldValues }
 }
 
 async function main() {
@@ -180,8 +235,7 @@ async function main() {
 
     const jumlahAttendance = await migrasiAttendance(dryRun)
     const jumlahProduct = await migrasiProduct(dryRun)
-    const jumlahVisitPhotoUrl = await migrasiVisitActivityPhotoUrl(dryRun)
-    const jumlahVisitFieldValues = await migrasiVisitActivityFieldValues(dryRun)
+    const { jumlahPhotoUrl: jumlahVisitPhotoUrl, jumlahFieldValues: jumlahVisitFieldValues } = await migrasiVisitActivity(dryRun)
 
     const total = jumlahAttendance + jumlahProduct + jumlahVisitPhotoUrl + jumlahVisitFieldValues
 
