@@ -29,6 +29,11 @@ export default function AttendanceReportPage() {
 
     const [loading, setLoading] = useState(false)
     const [page, setPage] = useState(1)
+    // Preview foto di dialog (bukan <a href target=_blank>) -- URL gateway
+    // kesimpan dengan Content-Disposition: attachment, jadi navigasi
+    // langsung ke-trigger download paksa. <img> di dalam halaman tidak
+    // kena disposition itu.
+    const [previewFoto, setPreviewFoto] = useState<string | null>(null)
 
     // ======================
     // FETCH
@@ -471,25 +476,33 @@ export default function AttendanceReportPage() {
 
                                 <td style={{ padding: 12 }}>
                                     {a.clock_in_photo_url ? (
-                                        <a href={resolvePhotoUrl(a.clock_in_photo_url) ?? undefined} target="_blank" rel="noopener noreferrer">
+                                        <button
+                                            type="button"
+                                            onClick={() => setPreviewFoto(resolvePhotoUrl(a.clock_in_photo_url))}
+                                            style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
+                                        >
                                             <img
                                                 src={resolvePhotoUrl(a.clock_in_photo_url) ?? undefined}
                                                 alt="Foto absen masuk"
                                                 style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 8 }}
                                             />
-                                        </a>
+                                        </button>
                                     ) : '-'}
                                 </td>
 
                                 <td style={{ padding: 12 }}>
                                     {a.clock_out_photo_url ? (
-                                        <a href={resolvePhotoUrl(a.clock_out_photo_url) ?? undefined} target="_blank" rel="noopener noreferrer">
+                                        <button
+                                            type="button"
+                                            onClick={() => setPreviewFoto(resolvePhotoUrl(a.clock_out_photo_url))}
+                                            style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
+                                        >
                                             <img
                                                 src={resolvePhotoUrl(a.clock_out_photo_url) ?? undefined}
                                                 alt="Foto absen pulang"
                                                 style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 8 }}
                                             />
-                                        </a>
+                                        </button>
                                     ) : '-'}
                                 </td>
 
@@ -550,6 +563,28 @@ export default function AttendanceReportPage() {
                 )}
 
             </div>
+
+            {previewFoto && (
+                <div
+                    onClick={() => setPreviewFoto(null)}
+                    style={{
+                        position: 'fixed',
+                        inset: 0,
+                        background: 'rgba(0,0,0,0.8)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        zIndex: 50,
+                        cursor: 'zoom-out'
+                    }}
+                >
+                    <img
+                        src={previewFoto}
+                        alt="Preview foto absen"
+                        style={{ maxWidth: '90vw', maxHeight: '90vh', borderRadius: 12 }}
+                    />
+                </div>
+            )}
 
         </div>
     )
