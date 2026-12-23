@@ -1,13 +1,17 @@
 /**
  * Klasifikasi nilai foto yang tersimpan di field_values.
  *
- * - 'empty'        : null / undefined / string kosong
+ * - 'empty'        : null / undefined / string kosong / bukan string
  * - 'external'     : URL http(s) eksternal
  * - 'legacy_local' : path upload lokal lama (/uploads/...)
  * - 'gateway_id'   : id file dari file gateway (sisanya)
  */
 function classifyPhotoValue(value) {
-    if (value === null || value === undefined || value === '') return 'empty'
+    // Bukan string (angka, objek, dst -- data rusak di field_values) juga
+    // 'empty': tidak di-resolve, tidak dihapus, tidak dimigrasi, dan
+    // applyResolvedLink mengembalikannya apa adanya. Dulu ini TypeError di
+    // .startsWith, yang membuat SATU nilai rusak meng-500 seluruh list.
+    if (typeof value !== 'string' || value === '') return 'empty'
     if (value.startsWith('http://') || value.startsWith('https://')) return 'external'
     if (value.startsWith('/uploads/')) return 'legacy_local'
     return 'gateway_id'

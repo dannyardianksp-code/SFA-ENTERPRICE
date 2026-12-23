@@ -26,6 +26,18 @@ describe('classifyPhotoValue', () => {
         assert.strictEqual(classifyPhotoValue('/uploads/x.jpg'), 'legacy_local')
     })
 
+    test('nilai bukan string (data rusak) dianggap empty, tidak throw', () => {
+        for (const v of [123, 0, true, {}, ['f_1'], { id: 'f_1' }]) {
+            assert.strictEqual(classifyPhotoValue(v), 'empty')
+        }
+    })
+
+    test('applyResolvedLink: nilai bukan string dikembalikan apa adanya', () => {
+        const obj = { x: 1 }
+        assert.strictEqual(applyResolvedLink(obj, new Map()), obj)
+        assert.strictEqual(applyResolvedLink(42, new Map()), 42)
+    })
+
     test('nilai lain dianggap gateway_id', () => {
         assert.strictEqual(classifyPhotoValue('f_abc123'), 'gateway_id')
     })
