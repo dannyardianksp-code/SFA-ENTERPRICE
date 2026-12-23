@@ -265,12 +265,12 @@ async function migrasiVisitActivity(dryRun, pelacak) {
 
         if (classifyPhotoValue(row.photo_url) === 'legacy_local') {
             tugasBaris.push({ jenis: 'photo_url', nilaiAsli: row.photo_url, stat: statPhotoUrl })
-            catatKandidat(statPhotoUrl, pelacak, 'visit-activity', row.photo_url)
+            catatKandidat(statPhotoUrl, pelacak, 'visit-activity:photo_url', row.photo_url)
         }
 
         for (const { key, value } of scanFieldValuesForLegacyPaths(row.field_values || {})) {
             tugasBaris.push({ jenis: 'field_values', key, nilaiAsli: value, stat: statFieldValues })
-            catatKandidat(statFieldValues, pelacak, 'visit-activity', value)
+            catatKandidat(statFieldValues, pelacak, 'visit-activity:field_values', value)
         }
 
         if (dryRun || tugasBaris.length === 0) continue
@@ -348,8 +348,8 @@ async function main() {
     const sumber = [
         ['Attendance (clock_in/clock_out photo_url)', 'attendance', statAttendance],
         ['Product (photo_url)', 'product', statProduct],
-        ['VisitActivity (photo_url legacy)', 'visit-activity', statPhotoUrl],
-        ['VisitActivity (field_values)', null, statFieldValues],
+        ['VisitActivity (photo_url legacy)', 'visit-activity:photo_url', statPhotoUrl],
+        ['VisitActivity (field_values)', 'visit-activity:field_values', statFieldValues],
     ]
 
     let hasilBersihkan = null
