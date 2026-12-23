@@ -42,7 +42,7 @@ Mount lengkapnya ada di `src/app.js`.
 | PUT | `/products/:id` | Admin-only, sama aturan foto dengan POST. |
 | DELETE | `/products/:id` | Admin-only. |
 
-`photo_url` di `GET /products` bisa berisi signed URL *sementara* dari file gateway (sama perilakunya dengan `clock_in_photo_url`/`clock_out_photo_url` di Attendance, lihat catatan di bagian itu) -- jangan disimpan/di-cache di sisi pemanggil.
+`photo_url` di `GET /products` dan di respons `POST /products` bisa berisi signed URL *sementara* dari file gateway (sama perilakunya dengan `clock_in_photo_url`/`clock_out_photo_url` di Attendance, lihat catatan di bagian itu) -- jangan disimpan/di-cache di sisi pemanggil.
 
 ## Order
 *(fitur lama, belum terhubung ke rancangan Order→SAP)*
@@ -59,7 +59,7 @@ Mount lengkapnya ada di `src/app.js`.
 | POST | `/visits/checkin` | Check-in dari Visit Plan terjadwal. Butuh `visit_plan_id`. |
 | POST | `/visits/checkin-nearby` | Check-in dadakan dari Nearby, tanpa Visit Plan. Butuh `customer_id` (bukan `visit_plan_id`). Backend otomatis bikin Visit Plan `source=ADHOC`. Gerbang kapabilitas: Menu Access platform MOBILE, menu_key `nearbyCheckin`, default MATI. |
 | GET | `/visits` | |
-| GET | `/visits/:id/products` | |
+| GET | `/visits/:id/products` | `photo_url` tiap produk di-resolve sama seperti `GET /products` (bisa signed URL sementara dari file gateway). |
 | GET | `/visits/:id` | |
 | POST | `/visits/:id/checkout` | |
 
