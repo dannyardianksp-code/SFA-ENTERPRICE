@@ -9,17 +9,13 @@ const PAGE_SIZE = 10
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
-// Awal dan akhir bulan berjalan, "YYYY-MM-DD" -- sama seperti default
-// di Report Visit.
-const awalBulanIni = () => {
+// Default filter tanggal = hari ini saja ("YYYY-MM-DD") -- supaya baris
+// yang langsung dirender pas pertama buka halaman tidak berat (fetch
+// tetap ambil semua, filter tanggal cuma di client -- lihat `filtered`
+// di bawah).
+const hariIni = () => {
     const d = new Date()
-    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-01`
-}
-
-const akhirBulanIni = () => {
-    const d = new Date()
-    const akhir = new Date(d.getFullYear(), d.getMonth() + 1, 0)
-    return `${akhir.getFullYear()}-${pad2(akhir.getMonth() + 1)}-${pad2(akhir.getDate())}`
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 }
 
 export default function ActivityListPage() {
@@ -30,8 +26,8 @@ export default function ActivityListPage() {
     const [areas, setAreas] = useState<any[]>([])
     const [activityTypes, setActivityTypes] = useState<any[]>([])
 
-    const [dateFrom, setDateFrom] = useState(awalBulanIni())
-    const [dateTo, setDateTo] = useState(akhirBulanIni())
+    const [dateFrom, setDateFrom] = useState(hariIni())
+    const [dateTo, setDateTo] = useState(hariIni())
     // Multi-pilih (model filter menu Customer) -- kosong = semua.
     const [areaFilter, setAreaFilter] = useState<number[]>([])
     const [salesFilter, setSalesFilter] = useState<number[]>([])
