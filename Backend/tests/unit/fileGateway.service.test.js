@@ -45,6 +45,94 @@ describe('fileGateway.service', () => {
     )
   })
 
+  test('uploadFile: 2xx dengan body null → FileGatewayError (bukan TypeError)', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    const { uploadFile, FileGatewayError } = require('../../src/services/fileGateway.service')
+
+    t.mock.method(globalThis, 'fetch', async () => new Response('null', { status: 201 }))
+    await assert.rejects(
+      () => uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance'),
+      (err) => err instanceof FileGatewayError && /tanpa id/.test(err.message)
+    )
+  })
+
+  test('uploadFile: 2xx dengan body {} / id bukan string / id kosong → FileGatewayError, bukan {id: undefined}', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    const { uploadFile, FileGatewayError } = require('../../src/services/fileGateway.service')
+
+    for (const body of ['{}', '{"id":123}', '{"id":""}']) {
+      t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 201 }))
+      await assert.rejects(
+        () => uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance'),
+        (err) => err instanceof FileGatewayError,
+        `body ${body} harus jadi FileGatewayError`
+      )
+    }
+  })
+
+  test('uploadFile: body 2xx tanpa id → storePhoto fallback ke disk', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    t.mock.method(console, 'warn', () => {})
+    t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 201 }))
+
+    const { storePhoto } = require('../../src/utils/photoUpload.util')
+    const hasil = await storePhoto(Buffer.from('isi'), 'uji-tanpa-id.jpg', 'image/jpeg', 'attendance')
+
+    assert.match(hasil, /^\/uploads\/\d+-uji-tanpa-id\.jpg$/)
+    const lokasi = require('path').join(__dirname, '..', '..', 'uploads', hasil.replace('/uploads/', ''))
+    require('fs').unlinkSync(lokasi)
+  })
+
+  test('semua panggilan fetch membawa AbortSignal (timeout)', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    const sinyal = []
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      sinyal.push(opts.signal)
+      if (opts.method === 'DELETE') return new Response(null, { status: 204 })
+      if (url.endsWith('/links')) return new Response(JSON.stringify({ links: [], missing: [] }), { status: 200 })
+      return new Response(JSON.stringify({ id: 'f_1' }), { status: 201 })
+    })
+
+    const svc = require('../../src/services/fileGateway.service')
+    await svc.uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance')
+    await svc.resolveLinks(['f_1'])
+    await svc.deleteFile('f_1')
+
+    assert.strictEqual(sinyal.length, 3)
+    for (const s of sinyal) assert.ok(s instanceof AbortSignal)
+    assert.ok(svc.TIMEOUT_UPLOAD_MS < 15000, 'upload harus timeout jauh di bawah timeout client mobile 15s')
+  })
+
+  test('timeout (TimeoutError dari AbortSignal) → upload FileGatewayError, links null, delete tidak throw', async (t) => {
+    process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.FILE_GATEWAY_API_KEY = 'sk_test'
+    t.mock.method(console, 'warn', () => {})
+    // Fetch yang "macet": baru reject saat signal-nya abort. Signal di sini
+    // di-abort manual (bukan nunggu 8 detik) dengan alasan TimeoutError,
+    // persis seperti yang dilempar AbortSignal.timeout().
+    t.mock.method(globalThis, 'fetch', (url, opts) => new Promise((_, reject) => {
+      opts.signal.addEventListener('abort', () => reject(opts.signal.reason))
+    }))
+    t.mock.method(AbortSignal, 'timeout', () => {
+      const c = new AbortController()
+      setImmediate(() => c.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')))
+      return c.signal
+    })
+
+    const svc = require('../../src/services/fileGateway.service')
+    await assert.rejects(
+      () => svc.uploadFile(Buffer.from('x'), 'foto.jpg', 'image/jpeg', 'attendance'),
+      (err) => err instanceof svc.FileGatewayError
+    )
+    const hasil = await svc.resolveLinks(['f_1'])
+    assert.strictEqual(hasil.get('f_1'), null)
+    await assert.doesNotReject(() => svc.deleteFile('f_1'))
+  })
+
   test('resolveLinks: ids kosong → Map kosong tanpa memanggil fetch', async (t) => {
     process.env.FILE_GATEWAY_BASE_URL = 'https://gw.test'
     process.env.FILE_GATEWAY_API_KEY = 'sk_test'

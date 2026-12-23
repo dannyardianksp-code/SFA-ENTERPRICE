@@ -8,6 +8,14 @@ function apiKey() {
   return process.env.FILE_GATEWAY_API_KEY
 }
 
+// Batas waktu tiap panggilan ke gateway. Tanpa ini, gateway yang nerima
+// koneksi tapi macet bikin request kita nunggu default undici (~300 detik).
+// Upload dibuat 8 detik supaya fallback disk masih jauh di dalam timeout
+// client mobile (15 detik).
+const TIMEOUT_UPLOAD_MS = 8000
+const TIMEOUT_LINKS_MS = 5000
+const TIMEOUT_DELETE_MS = 5000
+
 async function uploadFile(buffer, originalName, mimeType, category) {
   const form = new FormData()
   form.append('category', category)
@@ -19,11 +27,18 @@ async function uploadFile(buffer, originalName, mimeType, category) {
       method: 'POST',
       headers: { 'X-Api-Key': apiKey() },
       body: form,
+      signal: AbortSignal.timeout(TIMEOUT_UPLOAD_MS),
     })
     if (!res.ok) {
       throw new FileGatewayError(`upload gagal: status ${res.status}`)
     }
     json = await res.json()
+    // 2xx tanpa id yang valid (body null, {}, error dari proxy, dst) harus
+    // diperlakukan sebagai gagal supaya storePhoto fallback ke disk --
+    // jangan sampai foto tersimpan null tapi response bilang sukses.
+    if (!json || typeof json.id !== 'string' || json.id === '') {
+      throw new FileGatewayError('upload gagal: respons tanpa id')
+    }
   } catch (err) {
     if (err instanceof FileGatewayError) throw err
     throw new FileGatewayError(`upload gagal: ${err.message}`)
@@ -48,6 +63,7 @@ async function resolveSatuBatch(ids) {
       method: 'POST',
       headers: { 'X-Api-Key': apiKey(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
+      signal: AbortSignal.timeout(TIMEOUT_LINKS_MS),
     })
     if (!res.ok) throw new Error(`status ${res.status}`)
     const json = await res.json()
@@ -87,6 +103,7 @@ async function deleteFile(id) {
     res = await fetch(`${baseUrl()}/v1/files/${id}`, {
       method: 'DELETE',
       headers: { 'X-Api-Key': apiKey() },
+      signal: AbortSignal.timeout(TIMEOUT_DELETE_MS),
     })
   } catch (err) {
     console.warn(`deleteFile gagal untuk ${id}: ${err.message}`)
@@ -100,6 +117,9 @@ async function deleteFile(id) {
 
 module.exports = {
   FileGatewayError,
+  TIMEOUT_UPLOAD_MS,
+  TIMEOUT_LINKS_MS,
+  TIMEOUT_DELETE_MS,
   uploadFile,
   resolveLinks,
   deleteFile,
