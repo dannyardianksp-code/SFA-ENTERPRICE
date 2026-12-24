@@ -28,6 +28,13 @@ export default function VisitDetailPage() {
     const [role, setRole] =
         useState('')
 
+    // Preview foto di dialog (bukan <a href target=_blank>) -- URL gateway
+    // kesimpan dengan Content-Disposition: attachment, jadi navigasi
+    // langsung ke-trigger download paksa. <img> di dalam halaman tidak
+    // kena disposition itu.
+    const [previewFoto, setPreviewFoto] =
+        useState<string | null>(null)
+
     useEffect(() => {
 
         if (params.id) {
@@ -322,13 +329,13 @@ export default function VisitDetailPage() {
                                                                 {sumberFoto === 'GALLERY' ? 'Galeri' : 'Kamera'}
                                                             </span>
                                                         )}
-                                                        <a
-                                                            href={resolvePhotoUrl(nilai) ?? undefined}
-                                                            target="_blank"
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setPreviewFoto(resolvePhotoUrl(nilai))}
                                                             className="text-blue-600 font-semibold text-sm"
                                                         >
                                                             📷 View Photo
-                                                        </a>
+                                                        </button>
                                                     </span>
                                                 ) : (
                                                     <span className="text-slate-400 text-sm">No Photo</span>
@@ -354,6 +361,20 @@ export default function VisitDetailPage() {
                 ))}
 
             </div>
+
+            {previewFoto && (
+                <div
+                    onClick={() => setPreviewFoto(null)}
+                    className="fixed inset-0 flex items-center justify-center z-50 cursor-zoom-out"
+                    style={{ background: 'rgba(0,0,0,0.8)' }}
+                >
+                    <img
+                        src={previewFoto}
+                        alt="Preview foto activity"
+                        className="max-w-[90vw] max-h-[90vh] rounded-xl"
+                    />
+                </div>
+            )}
 
         </div>
     );
