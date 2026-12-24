@@ -36,6 +36,11 @@ export default function ActivityListPage() {
     const [page, setPage] = useState(1)
 
     const [loading, setLoading] = useState(false)
+    // Preview foto di dialog (bukan <a href target=_blank>) -- URL gateway
+    // kesimpan dengan Content-Disposition: attachment, jadi navigasi
+    // langsung ke-trigger download paksa. <img> di dalam halaman tidak
+    // kena disposition itu.
+    const [previewFoto, setPreviewFoto] = useState<string | null>(null)
 
     // ======================
     // FETCH
@@ -488,7 +493,11 @@ export default function ActivityListPage() {
                                                 .filter((f: any) => f.type === 'PHOTO')
                                                 .map((f: any) => (
                                                     <div key={f.label} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
-                                                        <a href={resolvePhotoUrl(f.value) ?? undefined} target="_blank" rel="noopener noreferrer">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setPreviewFoto(resolvePhotoUrl(f.value))}
+                                                            style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
+                                                        >
                                                             <img
                                                                 src={resolvePhotoUrl(f.value) ?? undefined}
                                                                 style={{
@@ -498,7 +507,7 @@ export default function ActivityListPage() {
                                                                     borderRadius: 8
                                                                 }}
                                                             />
-                                                        </a>
+                                                        </button>
                                                         {/* Sumber foto -- info audit, ADMINISTRATOR saja */}
                                                         {role === 'ADMINISTRATOR' && f.source && (
                                                             <span style={{
@@ -572,6 +581,28 @@ export default function ActivityListPage() {
                 </div>
 
             </div>
+
+            {previewFoto && (
+                <div
+                    onClick={() => setPreviewFoto(null)}
+                    style={{
+                        position: 'fixed',
+                        inset: 0,
+                        background: 'rgba(0,0,0,0.8)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        zIndex: 50,
+                        cursor: 'zoom-out'
+                    }}
+                >
+                    <img
+                        src={previewFoto}
+                        alt="Preview foto activity"
+                        style={{ maxWidth: '90vw', maxHeight: '90vh', borderRadius: 12 }}
+                    />
+                </div>
+            )}
 
         </div>
     )
