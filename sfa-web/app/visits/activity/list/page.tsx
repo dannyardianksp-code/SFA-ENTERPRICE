@@ -45,17 +45,13 @@ export default function ActivityListPage() {
     // ======================
     // FETCH
     // ======================
-    const fetchData = async () => {
-
-        setLoading(true)
+    // Dropdown filter (sales/area/jenis activity) -- tidak bergantung
+    // tanggal, cukup sekali ambil.
+    const fetchFilterLists = async () => {
 
         const token = localStorage.getItem('token')
 
-        const [aRes, uRes, arRes, tRes] = await Promise.all([
-
-            fetch(`${API_BASE_URL}/visit-activities`, {
-                headers: { Authorization: `Bearer ${token}` }
-            }),
+        const [uRes, arRes, tRes] = await Promise.all([
 
             fetch(`${API_BASE_URL}/users`, {
                 headers: { Authorization: `Bearer ${token}` }
@@ -71,27 +67,48 @@ export default function ActivityListPage() {
 
         ])
 
-        const aData = await aRes.json()
         const uData = await uRes.json()
         const arData = await arRes.json()
         const tData = await tRes.json()
 
-        setActivities(Array.isArray(aData) ? aData : [])
         setSalesUsers(Array.isArray(uData) ? uData : [])
         setActivityTypes(Array.isArray(tData) ? tData : [])
-
         setAreas(Array.isArray(arData) ? arData : [])
+    }
+
+    // Data activity -- SELALU kirim rentang tanggal ke backend (bukan cuma
+    // filter tampilan). Tanpa ini, fetch narik SELURUH riwayat activity
+    // (puluhan ribu baris, >15 detik, puluhan MB) tiap buka halaman,
+    // walau yang ditampilkan cuma hari ini.
+    const fetchActivities = async () => {
+
+        setLoading(true)
+
+        const token = localStorage.getItem('token')
+
+        const params = new URLSearchParams()
+        if (dateFrom) params.set('startDate', dateFrom)
+        if (dateTo) params.set('endDate', dateTo)
+
+        const aRes = await fetch(`${API_BASE_URL}/visit-activities?${params.toString()}`, {
+            headers: { Authorization: `Bearer ${token}` }
+        })
+
+        const aData = await aRes.json()
+
+        setActivities(Array.isArray(aData) ? aData : [])
 
         setLoading(false)
     }
 
     useEffect(() => {
         setRole(localStorage.getItem('role') || '')
+        fetchFilterLists()
     }, [])
 
     useEffect(() => {
-        fetchData()
-    }, [])
+        fetchActivities()
+    }, [dateFrom, dateTo])
 
     // user_id -> [area_id...], sama pola dengan Attendance -- area ada
     // di tabel users (bukan di visit-activities), dan sales bisa
@@ -351,7 +368,7 @@ export default function ActivityListPage() {
                 </div>
 
                 <button
-                    onClick={fetchData}
+                    onClick={fetchActivities}
                     style={{ alignSelf: 'flex-end' }}
                 >
                     🔄 Refresh

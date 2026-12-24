@@ -430,13 +430,18 @@ exports.getAll = async (req, res) => {
 
         ) {
 
+            // String mentah "YYYY-MM-DD 00:00:00" / "23:59:59.999", BUKAN
+            // new Date(startDate) -- new Date() mem-parse tanggal-saja
+            // sebagai tengah malam UTC, lalu Sequelize (timezone +07:00 di
+            // config) menggeser lagi +7 jam, jadi batas akhir hari malah
+            // meleset dan filter "hari ini" bisa balikin 0 baris.
             whereCondition.created_at = {
 
                 [Op.between]: [
 
-                    new Date(startDate),
+                    `${startDate} 00:00:00`,
 
-                    new Date(endDate)
+                    `${endDate} 23:59:59.999`
 
                 ]
 
