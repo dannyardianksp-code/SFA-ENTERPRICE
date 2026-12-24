@@ -44,42 +44,55 @@ export default function VisitHistoryPage() {
     // ======================
     // FETCH
     // ======================
-    const fetchData = async () => {
+    // Dropdown users/areas: sekali di awal saja, tidak tergantung tanggal.
+    const fetchFilterLists = async () => {
 
         const token = localStorage.getItem('token')
 
-        const [vRes, uRes, aRes] = await Promise.all([
-
-            fetch(`${API_BASE_URL}/visits`, {
-                headers: { Authorization: `Bearer ${token}` }
-            }),
-
-            // Area ada di tabel users, bukan di visits -- dipakai buat
-            // memetakan User.id (di setiap visit) ke Area-nya.
+        const [uRes, aRes] = await Promise.all([
             fetch(`${API_BASE_URL}/users`, {
                 headers: { Authorization: `Bearer ${token}` }
             }),
-
             fetch(`${API_BASE_URL}/areas`, {
                 headers: { Authorization: `Bearer ${token}` }
             })
-
         ])
 
-        const vData = await vRes.json()
         const uData = await uRes.json()
         const aData = await aRes.json()
 
-        setVisits(Array.isArray(vData) ? vData : [])
         setUsers(Array.isArray(uData) ? uData : [])
-
         setAreas(Array.isArray(aData) ? aData : [])
+    }
+
+    // Kirim from/to ke backend (bukan fetch seluruh riwayat lalu filter
+    // di client) -- pola sama dengan fix report activity: backend
+    // GET /visits sudah support query from/to, cuma belum pernah dipanggil
+    // dari halaman ini.
+    const fetchVisits = async () => {
+
+        const token = localStorage.getItem('token')
+
+        const params = new URLSearchParams()
+        if (dateFrom) params.set('from', dateFrom)
+        if (dateTo) params.set('to', dateTo)
+
+        const vRes = await fetch(`${API_BASE_URL}/visits?${params.toString()}`, {
+            headers: { Authorization: `Bearer ${token}` }
+        })
+
+        const vData = await vRes.json()
+        setVisits(Array.isArray(vData) ? vData : [])
     }
 
     useEffect(() => {
         setRole(localStorage.getItem('role') || '')
-        fetchData()
+        fetchFilterLists()
     }, [])
+
+    useEffect(() => {
+        fetchVisits()
+    }, [dateFrom, dateTo])
 
     // user_id -> [area_id...], dari daftar users (visit sendiri tidak
     // membawa area). Sales bisa di-assign ke LEBIH DARI SATU area
