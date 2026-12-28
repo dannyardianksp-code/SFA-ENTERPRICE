@@ -96,4 +96,51 @@ describe('sapGateway.service', () => {
       SapGatewayError
     )
   })
+
+  test('getBusinessPartner: sukses, GET ke URL yang benar, TANPA Idempotency-Key -> {ok:true, data}', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    let headerDikirim
+    let methodDikirim
+    let urlDikirim
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      urlDikirim = url
+      methodDikirim = opts.method
+      headerDikirim = opts.headers
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', name: 'TOKO A', groupCode: 102, udf: { U_IDU_CC_SALESMAN: 'S001' } }), { status: 200 })
+    })
+    const { getBusinessPartner } = require('../../src/services/sapGateway.service')
+    const hasil = await getBusinessPartner('ABCJKT001')
+    assert.strictEqual(urlDikirim, 'https://gw.test/v1/sap/business-partners/ABCJKT001')
+    assert.strictEqual(methodDikirim, 'GET')
+    assert.strictEqual(headerDikirim['X-Api-Key'], 'sgw_test')
+    assert.strictEqual(headerDikirim['Idempotency-Key'], undefined, 'GET murni baca, tidak boleh kirim Idempotency-Key')
+    assert.strictEqual(hasil.ok, true)
+    assert.strictEqual(hasil.data.cardCode, 'ABCJKT001')
+    assert.strictEqual(hasil.data.udf.U_IDU_CC_SALESMAN, 'S001')
+  })
+
+  test('getBusinessPartner: 404 NOT_FOUND -> {ok:false, status:404}, TIDAK throw', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    t.mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ code: 'NOT_FOUND', message: 'CardCode tidak ditemukan', requestId: 'r2' }), { status: 404 }))
+    const { getBusinessPartner } = require('../../src/services/sapGateway.service')
+    const hasil = await getBusinessPartner('TIDAKADA001')
+    assert.strictEqual(hasil.ok, false)
+    assert.strictEqual(hasil.status, 404)
+    assert.strictEqual(hasil.error.code, 'NOT_FOUND')
+    assert.strictEqual(hasil.requestId, 'r2')
+  })
+
+  test('getBusinessPartner: network error/timeout -> throw SapGatewayError', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    const { getBusinessPartner, SapGatewayError } = require('../../src/services/sapGateway.service')
+    t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed') })
+    await assert.rejects(
+      () => getBusinessPartner('ABCJKT001'),
+      SapGatewayError
+    )
+  })
 })

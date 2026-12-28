@@ -33,6 +33,19 @@ Mount lengkapnya ada di `src/app.js`.
 | PUT | `/customers/:id/status` | Aktif/nonaktifkan (admin-only). |
 | DELETE | `/customers/:id` | Admin-only. |
 
+## New Outlet Order (NOO)
+*(pengajuan customer baru -> approve Supervisor -> sinkron BusinessPartner ke SAP)*
+
+| Method | Path | Keterangan |
+|---|---|---|
+| POST | `/noo` | Role lapangan (MD/SPG/SALES) saja. Payload sama dengan `POST /customers` (lihat `customer.controller.js validateCreatePayload`). Bikin baris `customers` baru, `sap_sync_status = PENDING_APPROVAL`, `card_code` kandidat SAP auto-generate (3 huruf nama toko + kode area + urutan 3 digit, auto-bump kalau tabrakan lokal). |
+| GET | `/noo` | Supervisor ke atas (`PLAN_WRITER_ROLES`), disaring subtree hierarki. `?status=` salah satu dari `PENDING_APPROVAL\|REJECTED\|SYNCING\|SYNC_FAILED\|DRY_RUN\|SYNCED` (TANPA `NOT_SYNCED` -- itu customer biasa, bukan baris NOO). |
+| GET | `/noo/:id` | Supervisor ke atas, dibatasi subtree submitter (`noo_submitted_by`) -- 403 kalau di luar jangkauan, 404 kalau bukan baris NOO. |
+| POST | `/noo/:id/decide` | Supervisor ke atas, dibatasi subtree submitter (403 kalau di luar jangkauan). Body `{action: 'APPROVE'\|'REJECT', reason?}`. `REJECT` cuma ubah status (409 kalau NOO sudah diproses). `APPROVE` trigger panggilan SINKRON ke SAP Gateway (`POST /sap/business-partners`) -- row di-set `SYNCING` dulu baru dipanggil gatewaynya; hasil akhir (`SYNCED`/`DRY_RUN`/`SYNC_FAILED`) dibalas di `sapSync` pada body respons (HTTP tetap 200 selama request decide-nya sendiri valid). 400 kalau `channel` belum ada `sap_group_code` atau submitter belum ada `sap_slpcode` (NOO tetap `PENDING_APPROVAL`, tidak berubah). |
+| POST | `/noo/:id/retry-sync` | Sinkron ulang manual, cuma buat baris `SYNC_FAILED`/`DRY_RUN` (409 selain itu, termasuk `SYNCING` -- lagi diproses request lain). Supervisor ke atas, dibatasi subtree submitter sama seperti `/decide`. Bentuk respons sama (`sapSync`). |
+
+Status `sap_sync_status` di atas tidak ada job/cron otomatis -- retry memang cuma manual lewat `retry-sync`. Setiap percobaan sinkron (sukses/gagal) tercatat 1 baris di tabel `noo_sync_logs` (tidak ada endpoint baca untuk tabel ini, akses langsung lewat DB kalau perlu audit).
+
 ## Product
 
 | Method | Path | Keterangan |
