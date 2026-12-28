@@ -40,13 +40,14 @@ async function createBusinessPartner(payload, { idempotencyKey, clientUser, clie
   }
 
   if (!res.ok) {
+    const errBody = body && typeof body === 'object' ? body : {}
     return {
       ok: false,
       dryRun: false,
       status: res.status,
       data: null,
-      error: { code: body.code, message: body.message, sap: body.sap },
-      requestId: body.requestId || null,
+      error: { code: errBody.code, message: errBody.message, sap: errBody.sap },
+      requestId: errBody.requestId || null,
     }
   }
 

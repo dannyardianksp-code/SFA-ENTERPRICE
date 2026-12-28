@@ -73,6 +73,19 @@ describe('sapGateway.service', () => {
     )
   })
 
+  test('createBusinessPartner: non-2xx dengan body JSON null -> {ok:false,...} tanpa throw', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    t.mock.method(globalThis, 'fetch', async () => new Response('null', { status: 502 }))
+    const { createBusinessPartner } = require('../../src/services/sapGateway.service')
+    const hasil = await createBusinessPartner({ cardCode: 'x', name: 'x', groupCode: 102 }, { idempotencyKey: 'k' })
+    assert.strictEqual(hasil.ok, false)
+    assert.strictEqual(hasil.status, 502)
+    assert.strictEqual(hasil.data, null)
+    assert.strictEqual(hasil.error.code, undefined)
+    assert.strictEqual(hasil.requestId, null)
+  })
+
   test('createBusinessPartner: network error/timeout -> throw SapGatewayError', async (t) => {
     process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
     process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
