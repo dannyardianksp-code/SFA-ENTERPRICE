@@ -37,6 +37,10 @@ const User = db.define('User', {
     // Tarif gaji harian -- NULL berarti belum diset (bukan Rp 0). Lihat
     // payroll.controller.js.
     daily_rate: DataTypes.DECIMAL(10, 2),
+    // Kode SalesEmployee (SlpCode) di SAP untuk user ini -- dipakai saat
+    // sinkron NOO -> BusinessPartner. Varchar supaya tidak terikat tipe
+    // numerik dari SAP.
+    sap_slpcode: DataTypes.STRING,
     // Kolomnya varchar(20) di database, bukan ENUM, jadi tipenya STRING.
     // defaultValue dipasang di sini supaya user yang dibuat lewat
     // POST /api/users tidak dikembalikan dengan status: undefined.

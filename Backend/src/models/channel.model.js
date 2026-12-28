@@ -18,7 +18,9 @@ const Channel =
 
             name: {
                 type: DataTypes.STRING
-            }
+            },
+
+            sap_group_code: DataTypes.INTEGER
 
         },
 

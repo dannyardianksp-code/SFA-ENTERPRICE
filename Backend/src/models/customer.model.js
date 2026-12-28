@@ -23,6 +23,17 @@ const Customer = db.define('Customer', {
     // tetap utuh. Sama pola dengan users.status.
     status: DataTypes.ENUM('ACTIVE', 'INACTIVE'),
 
+    // Field SAP / New Outlet Order (NOO)
+    card_code: DataTypes.STRING,
+    sap_group_code: DataTypes.INTEGER,
+    sap_sync_status: DataTypes.ENUM('NOT_SYNCED', 'PENDING_APPROVAL', 'REJECTED', 'SYNCING', 'SYNC_FAILED', 'DRY_RUN', 'SYNCED'),
+    noo_submitted_by: DataTypes.INTEGER,
+    noo_submitted_at: DataTypes.DATE,
+    noo_decided_by: DataTypes.INTEGER,
+    noo_decided_at: DataTypes.DATE,
+    noo_rejected_reason: DataTypes.TEXT,
+    noo_sync_attempts: DataTypes.INTEGER,
+
     // Diisi manual oleh controller update, bukan oleh Sequelize.
     // `timestamps: false` dipertahankan: menyalakannya memaksa adanya
     // created_at juga, sedangkan customer lama tidak punya waktu
