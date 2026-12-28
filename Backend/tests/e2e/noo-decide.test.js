@@ -117,7 +117,6 @@ describe('POST /api/noo/:id/decide', () => {
     const dibuat = []
     let channelTanpaSapGroupCode
     let channelDenganSapGroupCode
-    let submitterDenganSlpcode
 
     before(async () => {
         await withDb(async (c) => {
@@ -143,21 +142,6 @@ describe('POST /api/noo/:id/decide', () => {
             )
             channelDenganSapGroupCode = hasilChannel.insertId
 
-            // User fixture BARU (bukan mengubah user asli manapun) dengan
-            // sap_slpcode TERISI -- dipakai sebagai noo_submitted_by
-            // supaya tes gateway-error (di bawah) lolos KEDUA pengecekan
-            // mapping SAP dan benar-benar sampai ke jalankanSinkronKeSap.
-            // supervisor_id DISET ke JAKARTA (bukan NULL) SENGAJA --
-            // exports.decide sekarang menegakkan hierarki-akses (Critical
-            // 3 review: assertWithinSubtree atas noo_submitted_by), jadi
-            // submitter fixture ini HARUS ada di subtree JAKARTA supaya
-            // JAKARTA (pemutus di tes gateway-error) tetap berwenang.
-            const [hasilUser] = await c.query(
-                `INSERT INTO users (name, role, sap_slpcode, status, supervisor_id) VALUES (?, 'MD', 'SLPE2E001', 'ACTIVE', ?)`,
-                ['E2E DECIDE TEST SUBMITTER', JAKARTA]
-            )
-            submitterDenganSlpcode = hasilUser.insertId
-
         })
     })
 
@@ -171,10 +155,6 @@ describe('POST /api/noo/:id/decide', () => {
 
             if (channelDenganSapGroupCode) {
                 await c.query('DELETE FROM channels WHERE id = ?', [channelDenganSapGroupCode])
-            }
-
-            if (submitterDenganSlpcode) {
-                await c.query('DELETE FROM users WHERE id = ?', [submitterDenganSlpcode])
             }
 
         })
@@ -309,78 +289,17 @@ describe('POST /api/noo/:id/decide', () => {
         })
     })
 
-    // Review Focus #5: error gateway (jaringan/timeout) saat APPROVE tidak
-    // boleh membuat baris tersangkut di SYNCING -- harus resolve ke
-    // SYNC_FAILED. Dibuktikan SUNGGUHAN (bukan mock): KALAU server di
-    // TEST_BASE_URL tidak punya SAP_GATEWAY_BASE_URL yang valid,
-    // sapGateway.service.js memanggil fetch(`${undefined}/v1/sap/business-
-    // partners`, ...) -- string URL itu gagal di-parse SEBELUM request
-    // apa pun sungguh dikirim (dibuktikan terpisah: fetch('undefined/v1/
-    // ...') melempar TypeError "Failed to parse URL" secara lokal, tanpa
-    // koneksi keluar sama sekali), lalu sapGateway.service.js
-    // membungkusnya jadi SapGatewayError -- PERSIS jalur "network/timeout
-    // gagal" yang mau diuji, tanpa pernah menyentuh gateway SAP yang
-    // sungguhan.
-    //
-    // PRECONDITION INI TIDAK BISA DICEK lewat `process.env` di berkas tes
-    // ini -- itu env proses TES, bukan proses SERVER di TEST_BASE_URL
-    // (bisa jadi mesin/container berbeda). Satu-satunya sinyal yang valid
-    // adalah MENGOBSERVASI perilaku server lewat respons HTTP-nya
-    // sendiri: kalau pesan error yang server catat BUKAN pola kegagalan
-    // parse-URL lokal, berarti server itu kemungkinan PUNYA
-    // SAP_GATEWAY_BASE_URL valid dan tes ini akan memanggil gateway
-    // SUNGGUHAN kalau dipaksa lanjut -- jadi di-skip EKSPLISIT lewat
-    // `t.skip(...)` (bukan dibiarkan "lolos" seolah sudah menguji
-    // sesuatu, dan bukan pula gagal palsu kalau precondition environment-
-    // nya memang beda).
-    test('APPROVE gagal gateway (server tanpa SAP_GATEWAY_BASE_URL valid) -> SYNC_FAILED, TIDAK tersangkut di SYNCING', async (t) => {
-        await withDb(async (c) => {
-            const id = await buatNooPending(c, {
-                channelId: channelDenganSapGroupCode,
-                submittedBy: submitterDenganSlpcode,
-            })
-            dibuat.push(id)
-
-            const res = await post(`/api/noo/${id}/decide`, { action: 'APPROVE' }, JAKARTA)
-
-            const polaKegagalanLokalParseUrl = /failed to parse url/i
-            const pesanSinkron = res.body?.sapSync?.error || ''
-
-            if (!(res.status === 200 && res.body?.sapSync?.status === 'SYNC_FAILED' && polaKegagalanLokalParseUrl.test(pesanSinkron))) {
-                t.skip(
-                    'Server di TEST_BASE_URL tampaknya punya SAP_GATEWAY_BASE_URL valid (atau sedang tidak bisa diobservasi) -- ' +
-                    'tes ini HANYA sah dijalankan terhadap server TANPA gateway terkonfigurasi, supaya tidak memanggil gateway ' +
-                    `sungguhan. Respons yang diterima: ${JSON.stringify(res.body)}`
-                )
-                return
-            }
-
-            assert.strictEqual(res.status, 200, JSON.stringify(res.body))
-            assert.strictEqual(res.body.sapSync.status, 'SYNC_FAILED', JSON.stringify(res.body))
-            assert.ok(res.body.sapSync.error, 'sapSync.error harus terisi pesan kegagalan gateway')
-
-            const [[row]] = await c.query(
-                'SELECT sap_sync_status, noo_sync_attempts FROM customers WHERE id = ?',
-                [id]
-            )
-            assert.strictEqual(
-                row.sap_sync_status,
-                'SYNC_FAILED',
-                'baris HARUS resolve ke SYNC_FAILED, bukan tersangkut di SYNCING'
-            )
-            assert.strictEqual(row.noo_sync_attempts, 1)
-
-            const [logs] = await c.query(
-                'SELECT sap_message FROM noo_sync_logs WHERE customer_id = ? ORDER BY id DESC LIMIT 1',
-                [id]
-            )
-            assert.strictEqual(logs.length, 1, 'kegagalan gateway (termasuk throw) tetap harus tercatat 1 baris NooSyncLog')
-            assert.match(
-                logs[0].sap_message || '',
-                /sapGateway gagal/i,
-                'sap_message harus merekam pesan SapGatewayError, bukan kosong'
-            )
-        })
-    })
+    // Review Focus #5 (error gateway saat APPROVE tidak boleh tersangkut di
+    // SYNCING): SEBELUMNYA diuji di sini lewat e2e yang mengirim POST
+    // APPROVE sungguhan dan BARU SESUDAHNYA memutuskan untuk men-skip kalau
+    // server punya SAP_GATEWAY_BASE_URL valid -- cacat (fold-in round 2):
+    // terhadap server dengan kredensial gateway sungguhan, request itu
+    // SUDAH TERKIRIM duluan sebelum tes sempat skip. Dihapus dan
+    // digantikan oleh unit test murni yang me-mock fetch supaya throw
+    // (jalur errJaringan) di
+    // tests/unit/noo.controller.test.js ("error jaringan (fetch throw)
+    // saat POST -> SYNC_FAILED lewat jalur errJaringan, tetap tercatat di
+    // NooSyncLog (pengganti e2e live gateway-failure)") -- tidak pernah
+    // menyentuh gateway sungguhan sama sekali, under kondisi apa pun.
 
 })

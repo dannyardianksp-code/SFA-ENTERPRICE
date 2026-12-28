@@ -527,18 +527,24 @@ const catatSyncLog = async ({ customerId, attempt, payload, hasil, errJaringan }
  * spec ("klik dobel atau retry jaringan TIDAK BOLEH bikin BusinessPartner
  * dobel di SAP").
  *
- * Dicocokkan lewat DUA sinyal yang harus SAMA-SAMA cocok (bukan salah
- * satu saja -- satu sinyal gampang kebetulan sama, dua sinyal berbeda
- * sumber kebetulan sama-sama jauh lebih kecil kemungkinannya):
- * `U_IDU_CC_SALESMAN` (SlpCode submitter -- field yang KITA isi saat
- * create) dan `name` (nama outlet). Kalau SALAH SATU tidak cocok (atau
- * datanya tidak lengkap), dianggap TIDAK cocok -- fail closed, supaya
- * tidak salah mengira BusinessPartner milik outlet LAIN sebagai milik
- * sendiri lalu menandai SYNCED padahal belum.
+ * Dicocokkan lewat TIGA sinyal, SEMUANYA harus cocok (bukan salah satu
+ * saja -- Important 1 review poin (b) putaran kedua: `U_IDU_CC_SALESMAN`
+ * + `name` saja TERLALU TIPIS, BusinessPartner outlet LAIN yang kebetulan
+ * punya salesman sama dan nama mirip bisa salah diadopsi sebagai "milik
+ * sendiri", membuat outlet yang SALAH ditandai SYNCED sementara outlet
+ * yang BENAR tidak pernah dibuatkan BP-nya):
+ * `U_IDU_CC_SALESMAN` (SlpCode submitter), `name` (nama outlet), DAN
+ * (`phone` ATAU `shipTo[0].street`, dicoba phone dulu -- field paling
+ * stabil/unik per outlet, address sebagai fallback kalau phone tidak
+ * tersedia di salah satu sisi). Kalau SALAH SATU dari ketiganya tidak
+ * cocok, ATAU phone MAUPUN address sama-sama tidak bisa dibandingkan
+ * (data tidak lengkap di salah satu sisi), dianggap TIDAK cocok -- fail
+ * closed, supaya tidak salah mengira BusinessPartner milik outlet LAIN
+ * sebagai milik sendiri lalu menandai SYNCED padahal belum.
  *
  * @param {object|null} bp data dari getBusinessPartner (hasil.data)
  * @param {{submitter:object}} refs
- * @param {{name:string}} customer
+ * @param {{name:string, phone?:string, address?:string}} customer
  * @returns {boolean}
  */
 const kemungkinanMilikSendiri = (bp, refs, customer) => {
@@ -560,7 +566,56 @@ const kemungkinanMilikSendiri = (bp, refs, customer) => {
         !!customer.name &&
         String(bp.name).trim().toUpperCase() === String(customer.name).trim().toUpperCase()
 
-    return cocokSlpcode && cocokNama
+    if (!cocokSlpcode || !cocokNama) {
+        return false
+    }
+
+    const hanyaDigit = (s) => String(s ?? '').replace(/\D/g, '')
+
+    const phoneBp = hanyaDigit(bp.phone)
+    const phoneKita = hanyaDigit(customer.phone)
+
+    if (phoneBp.length > 0 && phoneKita.length > 0) {
+        return phoneBp === phoneKita
+    }
+
+    const teksRapi = (s) => String(s ?? '').trim().toUpperCase()
+
+    const alamatBp = teksRapi(bp.shipTo?.[0]?.street)
+    const alamatKita = teksRapi(customer.address)
+
+    if (alamatBp.length > 0 && alamatKita.length > 0) {
+        return alamatBp === alamatKita
+    }
+
+    // Tidak ada phone MAUPUN address yang bisa dibandingkan di KEDUA sisi
+    // -- fail closed, slpcode+nama saja tidak cukup (lihat komentar di
+    // atas).
+    return false
+
+}
+
+/**
+ * Suffix 3-digit numerik di ekor sebuah card_code (format
+ * generateCandidateCardCode: `{3 huruf}{areaCode}{3 digit}`), atau
+ * `null` kalau 3 karakter terakhirnya bukan digit murni.
+ *
+ * @param {string|null|undefined} cardCode
+ * @returns {number|null}
+ */
+const parseCardCodeSuffix = (cardCode) => {
+
+    if (typeof cardCode !== 'string') {
+        return null
+    }
+
+    const suffix = cardCode.slice(-3)
+
+    if (!/^\d{3}$/.test(suffix)) {
+        return null
+    }
+
+    return parseInt(suffix, 10)
 
 }
 
@@ -591,15 +646,28 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
     let cardCode = customer.card_code
 
     // Indeks 0-based TERTINGGI yang sudah dipakai generateCandidateCardCode
-    // sejauh ini, dilacak TERPISAH dari `attempt` (Critical 1 review).
-    // `attempt` menghitung percobaan Idempotency-Key ke SAP; indeks ini
-    // menghitung kandidat CardCode yang sudah dicoba -- keduanya BISA
-    // bergerak beda kecepatan begitu local-skip (di bawah) ikut
-    // memakan indeks tanpa memakan attempt. Kalau kandidat baru selalu
-    // dihitung ulang dari `attempt - 1` secara membabi buta, sebuah
-    // local-skip bisa membuat indeks berikutnya MUNDUR ke kandidat yang
-    // sudah pernah dicoba (dan sudah diketahui bentrok).
-    let indeksKandidatTertinggi = attempt - 1
+    // sejauh ini, dilacak TERPISAH dari `attempt` (Critical 1 review,
+    // DAN perbaikan putaran kedua -- lihat di bawah).
+    //
+    // DISEED dari suffix NUMERIK card_code SAAT INI (customer.card_code),
+    // BUKAN dari `attempt - 1`. `attempt` (noo_sync_attempts) dan suffix
+    // card_code adalah DUA PENCACAH YANG TERPISAH: exports.create punya
+    // loop retry-nya SENDIRI (MAX_CODE_ATTEMPTS lokal di situ) yang bisa
+    // sudah membawa card_code ke suffix 002/003 SEMENTARA noo_sync_attempts
+    // masih 0 -- keduanya tidak pernah dijamin sinkron. Kalau index di
+    // sini tetap diseed dari `attempt - 1`, bump pertama akan
+    // meregenerasi suffix 001 (atau mengulang suffix yang SUDAH baru saja
+    // ditolak SAP), bukan benar-benar maju. Suffix aktual card_code
+    // SELALU mencerminkan kandidat TERTINGGI yang pernah dipakai baris
+    // ini, dari sumber APA PUN (create, atau bump sebelumnya) -- itulah
+    // satu-satunya sumber kebenaran yang benar buat titik mulai di sini.
+    //
+    // Fallback ke `attempt - 1` HANYA kalau card_code tidak ada / bukan
+    // berformat 3-digit di ekornya (seharusnya tidak pernah terjadi untuk
+    // baris NOO yang sah, tapi gagal tertutup ke sesuatu yang masuk akal
+    // lebih baik daripada melempar di sini).
+    const suffixSaatIni = parseCardCodeSuffix(customer.card_code)
+    let indeksKandidatTertinggi = suffixSaatIni !== null ? suffixSaatIni - 1 : attempt - 1
 
     /**
      * Mencari kandidat card_code BERIKUTNYA yang tersedia secara LOKAL
@@ -757,7 +825,7 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
             hasil.status === 422 &&
             /exist|sudah ada|duplicate/i.test(pesanError)
 
-        if (kemungkinanCollision && attempt < MAX_CODE_ATTEMPTS) {
+        if (kemungkinanCollision) {
 
             // Important 1 review (Anti-Goal spec: "klik dobel atau retry
             // jaringan TIDAK BOLEH bikin BusinessPartner dobel di SAP"):
@@ -765,22 +833,107 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
             // perlu bump ke CardCode baru, cek dulu apakah BP yang SAP
             // bilang "sudah ada" itu justru milik NOO ini SENDIRI dari
             // attempt sebelumnya (client timeout padahal SAP-nya sukses).
-            // Kalau cocok -> ini SUKSES yang terlambat diketahui, bukan
-            // collision -- jangan bikin BP kedua.
+            //
+            // DIJALANKAN TANPA DIGATE oleh `attempt < MAX_CODE_ATTEMPTS`
+            // (perbaikan putaran kedua -- bug baru yang sempat masuk):
+            // mengonfirmasi kepemilikan BUKAN "percobaan" yang dibatasi
+            // budget, ini pemeriksaan FAKTA yang bisa menyelesaikan baris
+            // jadi SYNCED bahkan di attempt TERAKHIR. Kalau ini digate
+            // oleh budget yang sama dengan bump, begitu budget habis
+            // (noo_sync_attempts KUMULATIF lintas retry-sync manual,
+            // tidak pernah reset) pengecekan ini TIDAK PERNAH jalan lagi
+            // walau BP-nya memang sudah ada -- baris permanen SYNC_FAILED
+            // tanpa jalan balik lewat API.
+            //
+            // attempt === 1 DIKECUALIKAN (tidak memanggil GET sama
+            // sekali): pada percobaan PERTAMA tidak mungkin ada percobaan
+            // SEBELUMNYA oleh NOO ini yang sudah sukses di SAP, jadi
+            // collision di sini SELALU tentang entitas lain -- tidak
+            // ambigu, tidak perlu diverifikasi.
             let bpCheck = null
             let bpCheckError = null
 
-            try {
+            if (attempt > 1) {
 
-                bpCheck = await getBusinessPartner(cardCode)
+                try {
 
-            } catch (err) {
+                    bpCheck = await getBusinessPartner(cardCode)
 
-                if (!(err instanceof SapGatewayError)) {
-                    throw err
+                } catch (err) {
+
+                    if (!(err instanceof SapGatewayError)) {
+                        throw err
+                    }
+
+                    bpCheckError = err
+
                 }
 
-                bpCheckError = err
+            }
+
+            if (!bpCheckError && bpCheck?.ok && kemungkinanMilikSendiri(bpCheck.data, refs, customer)) {
+
+                return {
+                    finalStatus: 'SYNCED',
+                    cardCode,
+                    attempt,
+                    requestId: hasil.requestId,
+                }
+
+            }
+
+            // "Aman di-bump" HANYA kalau ada BUKTI POSITIF CardCode ini
+            // BUKAN milik NOO ini sendiri -- bukan sekadar "gagal
+            // dikonfirmasi milik sendiri" (perbaikan putaran kedua: {ok:
+            // false} dari getBusinessPartner BUKAN sinyal "tidak ada",
+            // itu gateway GAGAL MENJAWAB -- 429/500/502/503/401/403 semua
+            // bisa muncul di sini, dan dulu SEMUANYA salah diperlakukan
+            // sama seperti "tidak ditemukan, aman bump"):
+            //  - attempt === 1 (tidak mungkin ambigu, lihat komentar di
+            //    atas), ATAU
+            //  - GET EKSPLISIT bilang TIDAK ADA (`!bpCheck.ok &&
+            //    bpCheck.status === 404` -- lihat getBusinessPartner di
+            //    sapGateway.service.js: non-2xx APA PUN, termasuk 404,
+            //    masuk cabang `{ok:false}`, jadi 404 harus dicek lewat
+            //    `status`, BUKAN lewat `ok`), ATAU
+            //  - GET berhasil, balas data BP sungguhan, tapi field
+            //    identitasnya TERBUKTI TIDAK cocok (kemungkinanMilikSendiri
+            //    false dengan data di tangan) -- confirmed itu BP milik
+            //    entitas lain.
+            // SETIAP hasil lain (gagal jaringan verifikasi, ATAU {ok:
+            // false} dengan status SELAIN 404) TIDAK BOLEH dianggap aman
+            // -- bukan tebak-tebakan, berhenti SYNC_FAILED.
+            const terbuktiBukanMilikSendiri =
+                attempt === 1 ||
+                (!bpCheckError && !!bpCheck && !bpCheck.ok && bpCheck.status === 404) ||
+                (!bpCheckError && !!bpCheck && bpCheck.ok && !!bpCheck.data && !kemungkinanMilikSendiri(bpCheck.data, refs, customer))
+
+            if (terbuktiBukanMilikSendiri && attempt < MAX_CODE_ATTEMPTS) {
+
+                attempt += 1
+
+                const kandidatBaru = await bumpKeKandidatBerikutnya()
+
+                if (kandidatBaru === null) {
+
+                    // Budget kandidat lokal (MAX_CODE_ATTEMPTS percobaan)
+                    // habis karena tertabrak index unik lokal berkali-kali
+                    // -- menyerah, retryable manual lewat retry-sync.
+                    return {
+                        finalStatus: 'SYNC_FAILED',
+                        cardCode,
+                        attempt,
+                        errorMessage:
+                            'Tidak ada kandidat CardCode baru yang tersedia (semua tertabrak index unik lokal) setelah beberapa percobaan.',
+                        requestId: hasil.requestId,
+                        httpStatus: hasil.status,
+                    }
+
+                }
+
+                cardCode = kandidatBaru
+
+                continue
 
             }
 
@@ -804,44 +957,29 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             }
 
-            if (bpCheck.ok && kemungkinanMilikSendiri(bpCheck.data, refs, customer)) {
+            if (!terbuktiBukanMilikSendiri) {
 
-                return {
-                    finalStatus: 'SYNCED',
-                    cardCode,
-                    attempt,
-                    requestId: hasil.requestId,
-                }
-
-            }
-
-            // BUKAN milik sendiri (atau tidak ditemukan sama sekali --
-            // 404, berarti 422 SAP tadi soal lain) -> collision genuine
-            // sejauh yang bisa kita pastikan, lanjut heuristik bump lama.
-            attempt += 1
-
-            const kandidatBaru = await bumpKeKandidatBerikutnya()
-
-            if (kandidatBaru === null) {
-
-                // Budget kandidat lokal (MAX_CODE_ATTEMPTS percobaan)
-                // habis karena tertabrak index unik lokal berkali-kali --
-                // menyerah, retryable manual lewat retry-sync.
+                // bpCheck balas {ok:false} dengan status SELAIN 404 (mis.
+                // 429/500/502/503/401/403) -- gateway gagal menjawab
+                // pertanyaan "ini punya siapa", bukan menjawab "tidak
+                // ada". Diam-diam menganggap ini "aman di-bump" adalah
+                // PERSIS pelanggaran Anti-Goal yang mau dicegah fungsi
+                // ini -- berhenti, SYNC_FAILED, biar manusia yang cek.
                 return {
                     finalStatus: 'SYNC_FAILED',
                     cardCode,
                     attempt,
                     errorMessage:
-                        'Tidak ada kandidat CardCode baru yang tersedia (semua tertabrak index unik lokal) setelah beberapa percobaan.',
+                        `Tidak bisa memastikan status CardCode ${cardCode} di SAP (verifikasi membalas status ${bpCheck?.status ?? 'tidak diketahui'}, bukan "tidak ditemukan") -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`,
                     requestId: hasil.requestId,
                     httpStatus: hasil.status,
                 }
 
             }
 
-            cardCode = kandidatBaru
-
-            continue
+            // terbuktiBukanMilikSendiri true TAPI budget attempt sudah
+            // habis (attempt >= MAX_CODE_ATTEMPTS) -- jatuh ke return
+            // generik di bawah.
 
         }
 
