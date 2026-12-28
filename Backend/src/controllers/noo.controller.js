@@ -9,6 +9,7 @@ const {
 
 const {
     FIELD_ROLES,
+    assertAreaChannelAccess,
 } = require('../utils/access.util')
 
 const {
@@ -26,6 +27,9 @@ const {
 
 const Customer =
     require('../models/customer.model')
+
+const User =
+    require('../models/user.model')
 
 const Area =
     require('../models/area.model')
@@ -70,6 +74,23 @@ const nextSequenceForYear = async (year) => {
 
 }
 
+/**
+ * Sama persis dengan findUserWithAreas di customer.controller.js:469 --
+ * tidak diekspor dari sana (privat), jadi dicopy di sini. Bentuk yang
+ * dibutuhkan assertAreaChannelAccess.
+ */
+const findUserWithAreas = (id) =>
+    User.findByPk(id, {
+        include: [
+            {
+                model: Area,
+                as: 'AssignedAreas',
+                attributes: ['id'],
+                through: { attributes: [] },
+            },
+        ],
+    })
+
 exports.create =
 async (req, res) => {
 
@@ -87,6 +108,26 @@ async (req, res) => {
 
         if (errors.length > 0) {
             return sendError(res, 400, errors[0])
+        }
+
+        const user = await findUserWithAreas(req.user.id)
+
+        if (!user) {
+            return sendError(res, 404, 'User tidak ditemukan.')
+        }
+
+        // Invarian yang sama dengan customer.controller.js exports.create
+        // (line ~286-294) dan visit.controller.js -- NOO tetap jalur
+        // pembuatan customer, jadi role dibatasi (RESTRICTED_ROLES) hanya
+        // boleh mengajukan untuk area+channel yang di-assign ke mereka.
+        const ditolak = assertAreaChannelAccess(
+            user,
+            values.areaId,
+            values.channelId
+        )
+
+        if (ditolak) {
+            return sendError(res, ditolak.status, ditolak.message)
         }
 
         // Referensi dibutuhkan untuk MEMBENTUK code (SFA) dan card_code

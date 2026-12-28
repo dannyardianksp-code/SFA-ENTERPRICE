@@ -124,6 +124,35 @@ describe('POST /api/noo', () => {
         assert.strictEqual(res.status, 403, JSON.stringify(res.body))
     })
 
+    // assertAreaChannelAccess (sama invarian dengan POST /api/customers) --
+    // MD dibatasi ke channel yang di-assign ke dirinya sendiri. NOO tetap
+    // jalur pembuatan customer, jadi pelanggaran ini harus ditolak 403
+    // di sini juga, bukan lolos membuat customer di channel orang lain.
+    test('channel di luar jangkauan sales ditolak 403', async () => {
+        const mysql = require('mysql2/promise')
+        const conn = await mysql.createConnection({
+            host: process.env.DB_HOST,
+            user: process.env.DB_USER,
+            password: process.env.DB_PASS,
+            database: process.env.DB_NAME,
+        })
+        const [rows] = await conn.query(
+            'SELECT id FROM channels WHERE id != ? LIMIT 1',
+            [opts.channels[0].id]
+        )
+        await conn.end()
+
+        if (rows.length === 0) return
+
+        const res = await post('/api/noo', payloadValid({
+            channel_id: rows[0].id,
+        }), { userId: USER_ID })
+        if (res.body?.id) dibuat.push(res.body.id)
+
+        assert.strictEqual(res.status, 403, JSON.stringify(res.body))
+        assert.match(res.body.message, /[Cc]hannel/)
+    })
+
     test('2 NOO nama toko identik + area sama -> card_code kedua beda (bump urutan)', async () => {
         const payload = payloadValid()
 
