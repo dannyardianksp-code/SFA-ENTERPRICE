@@ -1,0 +1,2 @@
+ALTER TABLE users
+    ADD COLUMN sap_slpcode VARCHAR(20) NULL;

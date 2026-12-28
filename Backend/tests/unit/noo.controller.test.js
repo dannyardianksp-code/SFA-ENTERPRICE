@@ -1,0 +1,784 @@
+const { test, describe, beforeEach, afterEach, mock } = require('node:test')
+const assert = require('node:assert')
+const {
+  buildBusinessPartnerPayload,
+  buildIdempotencyKey,
+  __jalankanSinkronKeSap: jalankanSinkronKeSap,
+  __syncingSudahBasi: syncingSudahBasi,
+  __BATAS_SYNCING_BASI_MS: BATAS_SYNCING_BASI_MS,
+} = require('../../src/controllers/noo.controller')
+const Customer = require('../../src/models/customer.model')
+const NooSyncLog = require('../../src/models/nooSyncLog.model')
+const db = require('../../src/config/database')
+const { generateCandidateCardCode } = require('../../src/utils/sapCardCode.util')
+
+describe('buildIdempotencyKey', () => {
+  test('format persis noo-{id}-attempt-{n}', () => {
+    assert.strictEqual(buildIdempotencyKey(42, 1), 'noo-42-attempt-1')
+  })
+})
+
+describe('buildBusinessPartnerPayload', () => {
+  test('groupCode dari channel.sap_group_code, UDF dari channel/customerGroup/area/submitter', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812' },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual(payload.cardCode, 'ABCJKT001')
+    assert.strictEqual(payload.groupCode, 102)
+    assert.strictEqual(payload.udf.U_IDU_CC_CHANNEL, 'GT')
+    assert.strictEqual(payload.udf.U_IDU_CC_GRPCUST, 'REG')
+    assert.strictEqual(payload.udf.U_IDU_CC_SALESMAN, 'S001')
+    assert.strictEqual(payload.udf.U_IDU_AREA, 'JKT')
+    assert.strictEqual(payload.shipTo[0].street, 'JL A')
+  })
+})
+
+// Important 2 review: jalankanSinkronKeSap TIDAK PERNAH DB/HTTP sungguhan
+// di sini -- globalThis.fetch dimock (sama pola tests/unit/sapGateway.
+// service.test.js), Customer.update/NooSyncLog.create dimock langsung di
+// model-nya (keduanya method statis Sequelize, aman dimock/direstore per
+// tes lewat t.mock.method, dibuktikan tidak bocor antar tes).
+describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSinkronKeSap)', () => {
+
+  const customer = () => ({
+    id: 1,
+    name: 'TOKO A',
+    address: 'JL A',
+    phone: '0812',
+    card_code: 'ABCJKT001',
+  })
+
+  const refs = () => ({
+    channel: { code: 'GT', sap_group_code: 102 },
+    area: { code: 'JKT' },
+    customerGroup: { code: 'REG' },
+    submitter: { sap_slpcode: 'S001' },
+  })
+
+  const aktor = { id: 99 }
+
+  // Yang dibaca controller dari DB: riwayat noo_sync_logs dan suffix
+  // card_code tertinggi di tabel customers. Tes cukup menimpa variabelnya.
+  let logs
+  let suffixLokal
+
+  /** Baris noo_sync_logs; default-nya timeout (mungkin sudah sampai SAP). */
+  const log = (attempt, patch = {}, { cust = customer(), ref = refs() } = {}) => ({
+    attempt_number: attempt,
+    request_payload: buildBusinessPartnerPayload(cust, ref),
+    response_status: null,
+    response_body: null,
+    ...patch,
+  })
+
+  const DITOLAK = { response_status: 400, response_body: { code: 'VALIDATION' } }
+
+  beforeEach(() => {
+    logs = [log(1)]
+    suffixLokal = 0
+    mock.method(NooSyncLog, 'findAll', async () => logs)
+    mock.method(db, 'query', async () => [{ maxSuffix: suffixLokal }])
+  })
+
+  afterEach(() => mock.restoreAll())
+
+  const responGet404 = () =>
+    new Response(JSON.stringify({ code: 'NOT_FOUND', message: 'tidak ada' }), { status: 404 })
+
+  const responPost422Collision = () =>
+    new Response(
+      JSON.stringify({ code: 'SAP_BUSINESS_ERROR', message: 'gagal', sap: { code: '-5002', message: 'CardCode sudah ada' } }),
+      { status: 422 }
+    )
+
+  test('422 collision -> bump ke kandidat tersedia -> SYNCED pada attempt kedua', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return responGet404()
+      postCount += 1
+      if (postCount === 1) return responPost422Collision()
+      return new Response(JSON.stringify({ name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 1 })
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.attempt, 2)
+    assert.strictEqual(hasil.cardCode, kandidatHarapan)
+    assert.strictEqual(postCount, 2, 'harus ada 2 panggilan POST: attempt gagal (collision) + attempt bump yang sukses')
+  })
+
+  test('collision bump kena UNIQUE index lokal -> lanjut ke kandidat berikutnya, BUKAN melempar/500 (Critical 1)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return responGet404()
+      postCount += 1
+      if (postCount === 1) return responPost422Collision()
+      return new Response(JSON.stringify({ name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+
+    let updateCount = 0
+    t.mock.method(Customer, 'update', async () => {
+      updateCount += 1
+      if (updateCount === 1) {
+        const err = new Error('Duplicate entry for key uniq_customers_card_code')
+        err.name = 'SequelizeUniqueConstraintError'
+        throw err
+      }
+      return [1]
+    })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    // Kandidat index 1 (attempt urutan ke-2) DIANGGAP tertabrak index unik
+    // lokal (updateCount === 1 di atas) -- harus SKIP ke index 2, bukan
+    // melempar SequelizeUniqueConstraintError ke luar jalankanSinkronKeSap.
+    const kandidatYangDiskip = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 1 })
+    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 2 })
+    assert.notStrictEqual(kandidatYangDiskip, kandidatHarapan, 'precondition tes: dua kandidat ini harus berbeda')
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED', 'tertabrak unique index lokal TIDAK BOLEH membuat jalankanSinkronKeSap melempar/gagal')
+    assert.strictEqual(hasil.cardCode, kandidatHarapan, 'harus memakai kandidat index 2 (yang index 1 di-skip)')
+    assert.strictEqual(updateCount, 2, 'harus ada 2 percobaan tulis Customer.update: 1 tertabrak unique, 1 berhasil')
+  })
+
+  test('attempt habis (collision terus-menerus sampai MAX_CODE_ATTEMPTS) -> SYNC_FAILED, bukan loop tanpa batas', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return responGet404()
+      postCount += 1
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(hasil.attempt, 3, 'MAX_CODE_ATTEMPTS di modul ini = 3 -- harus berhenti tepat di situ, bukan lebih')
+    assert.strictEqual(postCount, 3, 'harus tepat 3 panggilan POST ke gateway, bukan tanpa batas')
+  })
+
+  test('dryRun:true -> DRY_RUN, TIDAK PERNAH SYNCED', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    t.mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ dryRun: true, payload: { cardCode: 'ABCJKT001' } }), { status: 200 }))
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'DRY_RUN')
+    assert.strictEqual(hasil.attempt, 1)
+  })
+
+  test('422 collision tapi BP yang sudah ada ternyata MILIK SENDIRI (slpcode + nama + telepon cocok) -> SYNCED tanpa bump (Important 1 / Anti-Goal: no duplicate BP)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ name: 'TOKO A', phone: '0812', udf: { U_IDU_CC_SALESMAN: 'S001' } }), { status: 200 })
+      }
+      postCount += 1
+      return responPost422Collision()
+    })
+    let updateCalled = false
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    // attemptAwal=2 -- ownership check HANYA jalan saat attempt > 1 (bukan di
+    // percobaan pertama, karena di attempt 1 belum ada kemungkinan NOO ini
+    // sendiri yang sudah pernah sampai SAP).
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.attempt, 2, 'tidak boleh bump attempt -- ini bukan collision genuine')
+    assert.strictEqual(hasil.cardCode, 'ABCJKT001', 'cardCode TIDAK BOLEH berubah -- BP yang sudah ada ini milik NOO ini sendiri')
+    assert.strictEqual(postCount, 1, 'TIDAK BOLEH ada POST kedua -- itu akan membuat BusinessPartner dobel di SAP')
+    assert.strictEqual(updateCalled, false, 'tidak boleh ada bump card_code sama sekali')
+  })
+
+  test('attempt === 1 -> ownership check TIDAK dijalankan sama sekali, collision langsung bump (attempt 1 mustahil sudah pernah sampai SAP)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let getCalled = false
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') { getCalled = true; return responGet404() }
+      postCount += 1
+      if (postCount === 1) return responPost422Collision()
+      return new Response(JSON.stringify({ name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.attempt, 2, 'harus bump, bukan dianggap milik sendiri')
+    assert.strictEqual(getCalled, false, 'GET verifikasi kepemilikan TIDAK boleh dipanggil sama sekali di attempt 1')
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: slpcode+nama cocok TAPI telepon/alamat beda, log attempt HILANG -> UNKNOWN (bukan FOREIGN), SYNC_FAILED, TIDAK bump', async (t) => {
+    logs = []
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({
+          name: 'TOKO A',
+          phone: '0899999999',
+          shipTo: [{ street: 'JL LAIN SEKALI' }],
+          udf: { U_IDU_CC_SALESMAN: 'S001' },
+        }), { status: 200 })
+      }
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    // Phone/address yang BISA dibandingkan tapi BEDA dulu ditafsirkan
+    // sebagai bukti "FOREIGN" (aman bump) -- itu SALAH: phone/address
+    // boleh berubah/berbeda format tanpa berarti outletnya beda, jadi ini
+    // HARUS UNKNOWN (tidak terbukti milik sendiri, tidak terbukti juga
+    // bukan) -> SYNC_FAILED, BUKAN bump.
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED', 'telepon/alamat beda itu UNKNOWN, bukan FOREIGN -- tidak boleh bump')
+    assert.strictEqual(updateCalled, false, 'tidak boleh ada bump card_code sama sekali saat UNKNOWN')
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: tidak ada phone/address di kedua sisi, log attempt HILANG -> UNKNOWN, SYNC_FAILED, TIDAK bump', async (t) => {
+    logs = []
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        // Tidak ada phone, tidak ada shipTo -- field identitas lain
+        // (salesman+nama) cocok, tapi TIDAK ADA cara memverifikasi lebih
+        // jauh. phone/address SAMA-SAMA opsional di NOO (validateCreate
+        // Payload tidak mewajibkannya), jadi ini kasus yang TERJADI di
+        // dunia nyata, bukan cuma teoretis.
+        return new Response(JSON.stringify({ name: 'TOKO A', udf: { U_IDU_CC_SALESMAN: 'S001' } }), { status: 200 })
+      }
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const pelangganTanpaKontak = { ...customer(), phone: null, address: null }
+
+    const hasil = await jalankanSinkronKeSap(pelangganTanpaKontak, refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED', 'tidak ada cara memastikan OWN atau FOREIGN -- harus berhenti, bukan ditebak')
+    assert.strictEqual(updateCalled, false, 'tidak boleh ada bump card_code sama sekali saat UNKNOWN')
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: respons BP tanpa field identitas sama sekali ({}) -> UNKNOWN, SYNC_FAILED (fix putaran 3)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return new Response(JSON.stringify({}), { status: 200 })
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(updateCalled, false)
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: salesman terbukti BEDA (comparable di kedua sisi) -> FOREIGN, aman bump', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ name: 'TOKO A', phone: '0812', udf: { U_IDU_CC_SALESMAN: 'S999_BEDA' } }), { status: 200 })
+      }
+      postCount += 1
+      if (postCount === 1) return responPost422Collision()
+      return new Response(JSON.stringify({ name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED', 'FOREIGN -> bump -> sukses di kandidat baru')
+    assert.strictEqual(hasil.attempt, 3, 'harus bump dulu (FOREIGN terbukti), baru sukses')
+    assert.strictEqual(hasil.cardCode !== 'ABCJKT001', true, 'cardCode harus berubah -- BP lama terbukti milik entitas lain')
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: U_IDU_CC_SALESMAN string KOSONG di respons BP -> UNKNOWN (bukan FOREIGN), SYNC_FAILED, TIDAK bump (fix putaran 4)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        // Nama, telepon, dan alamat semuanya cocok -- satu-satunya yang
+        // "beda" adalah UDF salesman yang kosong, dan kosong itu berarti
+        // tidak ada data, BUKAN bukti salesman-nya beda.
+        return new Response(JSON.stringify({
+          name: 'TOKO A',
+          phone: '0812',
+          shipTo: [{ street: 'JL A' }],
+          udf: { U_IDU_CC_SALESMAN: '' },
+        }), { status: 200 })
+      }
+      postCount += 1
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED', 'salesman kosong itu UNKNOWN, bukan FOREIGN -- tidak boleh bump')
+    assert.strictEqual(hasil.cardCode, 'ABCJKT001', 'cardCode TIDAK BOLEH berubah saat UNKNOWN')
+    assert.strictEqual(postCount, 1, 'TIDAK BOLEH ada POST kedua -- itu bisa membuat BusinessPartner dobel di SAP')
+    assert.strictEqual(updateCalled, false, 'tidak boleh ada bump card_code sama sekali saat UNKNOWN')
+  })
+
+  test('heuristik kepemilikan tiga-keadaan: U_IDU_CC_SALESMAN cuma beda spasi di ujung -> tetap OWN, SYNCED tanpa bump (fix putaran 4)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ name: 'TOKO A', phone: '0812', udf: { U_IDU_CC_SALESMAN: 'S001 ' } }), { status: 200 })
+      }
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.cardCode, 'ABCJKT001')
+    assert.strictEqual(updateCalled, false, 'tidak boleh ada bump card_code sama sekali')
+  })
+
+  test('verifikasi GET ambigu (503) saat collision -> TIDAK dianggap aman untuk bump, SYNC_FAILED (Important 1)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ code: 'SAP_UNAVAILABLE', message: 'gateway down' }), { status: 503 })
+      }
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED', 'GET ambigu (bukan 404 pasti) TIDAK BOLEH ditafsirkan aman untuk bump')
+    assert.strictEqual(updateCalled, false, 'tidak boleh bump card_code tanpa kepastian')
+  })
+
+  test('verifikasi GET gagal total (network error) saat collision -> SYNC_FAILED, bukan ditebak aman (Important 1)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let updateCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') throw new Error('ECONNRESET')
+      return responPost422Collision()
+    })
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 2, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(updateCalled, false)
+  })
+
+  test('ownership check tetap jalan walau attempt sudah di MAX_CODE_ATTEMPTS -> tetap bisa SYNCED, bukan auto SYNC_FAILED (fix: ownership check tidak boleh unreachable)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ name: 'TOKO A', phone: '0812', udf: { U_IDU_CC_SALESMAN: 'S001' } }), { status: 200 })
+      }
+      return responPost422Collision()
+    })
+    let updateCalled = false
+    t.mock.method(Customer, 'update', async () => { updateCalled = true; return [1] })
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    // attemptAwal = MAX_CODE_ATTEMPTS (3): budget bump sudah habis, TAPI ownership
+    // check harus tetap dijalankan dan bisa resolve ke SYNCED.
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 3, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED', 'ownership check harus tetap bisa SYNCED walau attempt budget sudah habis')
+    assert.strictEqual(updateCalled, false)
+  })
+
+  test('card_code suffix seeding pakai suffix card_code AKTUAL, bukan attemptAwal -- 1 (Critical 1 round 2)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let postCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return responGet404()
+      postCount += 1
+      if (postCount === 1) return responPost422Collision()
+      return new Response(JSON.stringify({ name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    // customer.card_code sudah di suffix 002 (exports.create's retry loop sendiri
+    // sudah maju duluan), TAPI noo_sync_attempts (attemptAwal) masih 1 -- dua
+    // counter ini independen. Kandidat berikutnya HARUS 003, bukan 001 (yang akan
+    // regresi/mengulang suffix yang sudah pernah dipakai).
+    const pelangganSuffix002 = { ...customer(), card_code: 'ABCJKT002' }
+    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 2 })
+    assert.strictEqual(kandidatHarapan.slice(-3), '003', 'precondition tes: kandidat attempt-index 2 harus suffix 003')
+
+    const hasil = await jalankanSinkronKeSap(pelangganSuffix002, refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.cardCode, kandidatHarapan, 'harus lanjut ke suffix 003 (dari card_code aktual), bukan mengulang ke 001 (dari attemptAwal - 1)')
+  })
+
+  test('error jaringan (fetch throw) saat POST -> SYNC_FAILED lewat jalur errJaringan, tetap tercatat di NooSyncLog (pengganti e2e live gateway-failure)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    let logCalled = false
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') return responGet404()
+      throw new Error('ECONNREFUSED')
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async (data) => { logCalled = true; return data })
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(logCalled, true, 'kegagalan jaringan tetap harus tercatat di NooSyncLog')
+  })
+
+  // ---- Bukti kepemilikan dari payload yang TERKIRIM (noo_sync_logs) ----
+
+  /** Menjalankan 1 retry (attemptAwal=2) yang kena 422; BP di SAP = `bp`. */
+  const retryKenaCollision = async (t, { bp, cust = customer(), ref = refs(), attemptAwal = 2 }) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+
+    const post = []
+    let getCount = 0
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        getCount += 1
+        return new Response(JSON.stringify(bp), { status: 200 })
+      }
+      post.push({ body: JSON.parse(opts.body), key: opts.headers['Idempotency-Key'] })
+      return post.length === 1
+        ? responPost422Collision()
+        : new Response(JSON.stringify({ name: cust.name }), { status: 201 })
+    })
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+    const hasil = await jalankanSinkronKeSap(cust, ref, attemptAwal, aktor)
+    return { hasil, post, getCount }
+  }
+
+  const tanpaKontak = () => ({ ...customer(), phone: null, address: null })
+
+  // BP yang dibuat attempt 1, dengan data SAAT ITU.
+  const BP_SENDIRI = { name: 'TOKO A', phone: '0812', shipTo: [{ street: 'JL A' }], udf: { U_IDU_CC_SALESMAN: 'S001' } }
+  const BP_SENDIRI_TANPA_KONTAK = { name: 'TOKO A', udf: { U_IDU_CC_SALESMAN: 'S001' } }
+  const BP_ASING = { name: 'ABC MART', phone: '0877', udf: { U_IDU_CC_SALESMAN: 'S777' } }
+
+  const SKENARIO = {
+    'tidak ada yang diedit': {},
+    'nama diedit': { cust: { ...customer(), name: 'TOKO A JAYA' } },
+    'slpcode diedit': { ref: { ...refs(), submitter: { sap_slpcode: 'S002' } } },
+    'telepon+alamat diedit': { cust: { ...customer(), phone: '0899', address: 'JL BARU' } },
+    'tanpa telepon/alamat': { cust: tanpaKontak(), terkirim: { cust: tanpaKontak() }, bpSendiri: BP_SENDIRI_TANPA_KONTAK },
+  }
+
+  for (const [nama, { cust, ref, terkirim, bpSendiri = BP_SENDIRI }] of Object.entries(SKENARIO)) {
+
+    test(`attempt 1 timeout tercatat, ${nama}: BP sendiri -> SYNCED tanpa bump`, async (t) => {
+      logs = [log(1, {}, terkirim)]
+      const { hasil, post } = await retryKenaCollision(t, { bp: bpSendiri, cust, ref })
+
+      assert.strictEqual(hasil.finalStatus, 'SYNCED')
+      assert.strictEqual(hasil.cardCode, 'ABCJKT001')
+      assert.strictEqual(post.length, 1, 'POST kedua = BusinessPartner dobel')
+    })
+
+    test(`attempt 1 timeout tercatat, ${nama}: BP asing -> bump`, async (t) => {
+      logs = [log(1, {}, terkirim)]
+      const { hasil, post } = await retryKenaCollision(t, { bp: BP_ASING, cust, ref })
+
+      assert.strictEqual(hasil.finalStatus, 'SYNCED')
+      assert.strictEqual(post.length, 2)
+      assert.notStrictEqual(hasil.cardCode, 'ABCJKT001')
+    })
+
+    test(`log attempt 1 HILANG, ${nama}: BP asing -> SYNC_FAILED, tidak pernah dibaca FOREIGN`, async (t) => {
+      logs = []
+      const { hasil, post } = await retryKenaCollision(t, { bp: BP_ASING, cust, ref })
+
+      assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+      assert.strictEqual(post.length, 1)
+    })
+
+    test(`log attempt 1 HILANG, ${nama}: BP sendiri -> tidak pernah bump`, async (t) => {
+      logs = []
+      const { hasil, post } = await retryKenaCollision(t, { bp: bpSendiri, cust, ref })
+
+      // Hanya kecocokan PENUH dengan data sekarang yang cukup buat OWN.
+      assert.strictEqual(hasil.finalStatus, nama === 'tidak ada yang diedit' ? 'SYNCED' : 'SYNC_FAILED')
+      assert.strictEqual(hasil.cardCode, 'ABCJKT001')
+      assert.strictEqual(post.length, 1)
+    })
+
+    for (const [jenis, bp] of [['mirip milik sendiri', bpSendiri], ['asing', BP_ASING]]) {
+      test(`attempt 1 pasti ditolak, ${nama}: BP ${jenis} -> mustahil buatan kita, bump tanpa GET`, async (t) => {
+        logs = [log(1, DITOLAK, terkirim)]
+        const { hasil, post, getCount } = await retryKenaCollision(t, { bp, cust, ref })
+
+        assert.strictEqual(hasil.finalStatus, 'SYNCED')
+        assert.strictEqual(post.length, 2)
+        assert.strictEqual(getCount, 0)
+      })
+    }
+
+  }
+
+  test('dry-run tercatat = pasti tidak menulis ke SAP -> bump; 2xx TANPA penanda dryRun = mungkin menulis -> cek kepemilikan', async (t) => {
+    logs = [log(1, { response_status: 200, response_body: { dryRun: true, payload: {} } })]
+    const dry = await retryKenaCollision(t, { bp: BP_SENDIRI })
+    assert.strictEqual(dry.post.length, 2)
+    t.mock.restoreAll()
+
+    logs = [log(1, { response_status: 201, response_body: { cardCode: 'ABCJKT001' } })]
+    const sukses = await retryKenaCollision(t, { bp: BP_SENDIRI })
+    assert.strictEqual(sukses.post.length, 1)
+    assert.strictEqual(sukses.hasil.finalStatus, 'SYNCED')
+  })
+
+  test('status 5xx tercatat dianggap mungkin sampai SAP -> tidak bump untuk BP sendiri', async (t) => {
+    logs = [log(1, { response_status: 502, response_body: { code: 'SAP_AUTH' } })]
+    const { hasil, post } = await retryKenaCollision(t, { bp: BP_SENDIRI, cust: { ...customer(), name: 'TOKO A JAYA' } })
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(post.length, 1)
+  })
+
+  test('dua attempt tak pasti dengan nama berbeda: BP cocok salah satu -> OWN, bukan FOREIGN karena beda dari yang lain', async (t) => {
+    const jaya = { ...customer(), name: 'TOKO A JAYA' }
+    logs = [log(1), log(2, {}, { cust: jaya })]
+    const { hasil, post } = await retryKenaCollision(t, { bp: BP_SENDIRI, cust: jaya, attemptAwal: 3 })
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(post.length, 1)
+  })
+
+  test('attempt tak pasti untuk CardCode LAIN bukan bukti untuk CardCode ini -> bump', async (t) => {
+    logs = [log(1, {}, { cust: { ...customer(), card_code: 'XYZJKT009' } })]
+    const { post, getCount } = await retryKenaCollision(t, { bp: BP_SENDIRI })
+    assert.strictEqual(post.length, 2)
+    assert.strictEqual(getCount, 0)
+  })
+
+  test('sebagian log hilang (attempt 2) -> tetap tidak pernah FOREIGN', async (t) => {
+    logs = [log(1, DITOLAK)]
+    const { hasil, post } = await retryKenaCollision(t, { bp: BP_ASING, attemptAwal: 3 })
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(post.length, 1)
+  })
+
+  test('gagal membaca riwayat -> diperlakukan sebagai log hilang, tidak bump dan tidak melempar', async (t) => {
+    t.mock.method(NooSyncLog, 'findAll', async () => { throw new Error('db putus') })
+    const { hasil, post } = await retryKenaCollision(t, { bp: BP_ASING })
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(post.length, 1)
+  })
+
+  test('kolom JSON berupa string (MariaDB) tetap terbaca', async (t) => {
+    const l = log(1)
+    logs = [{ ...l, request_payload: JSON.stringify(l.request_payload) }]
+    const { hasil } = await retryKenaCollision(t, { bp: BP_SENDIRI, cust: { ...customer(), name: 'TOKO A JAYA' } })
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.cardCode, 'ABCJKT001')
+  })
+
+  for (const [nama, bp] of [
+    ['nama BP spasi doang', { ...BP_SENDIRI, name: '   ' }],
+    ['nama BP null', { ...BP_SENDIRI, name: null }],
+    ['BP kosong {}', {}],
+  ]) {
+    test(`${nama} -> tidak ada data, UNKNOWN, tidak bump`, async (t) => {
+      const { hasil, post } = await retryKenaCollision(t, { bp })
+      assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+      assert.strictEqual(post.length, 1)
+    })
+  }
+
+  // ---- C1: titik mulai bump ----
+
+  test('bump saat 002-004 sudah dipakai lokal -> langsung 005', async (t) => {
+    suffixLokal = 4
+    logs = []
+    const { hasil } = await retryKenaCollision(t, { bp: BP_ASING, attemptAwal: 1 })
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.cardCode, generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 4 }))
+    assert.strictEqual(hasil.cardCode.slice(-3), '005')
+  })
+
+  test('semua percobaan lokal kalah balapan -> SYNC_FAILED, attempt TIDAK naik (tidak ada POST, tidak akan ada log)', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    t.mock.method(globalThis, 'fetch', async () => responPost422Collision())
+    t.mock.method(NooSyncLog, 'create', async () => ({}))
+    let tulis = 0
+    t.mock.method(Customer, 'update', async () => {
+      tulis += 1
+      throw Object.assign(new Error('dup'), { name: 'SequelizeUniqueConstraintError' })
+    })
+
+    const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+    assert.strictEqual(hasil.attempt, 1)
+    assert.strictEqual(tulis, 3)
+  })
+
+  // ---- I2: jatah bump per request ----
+
+  test('noo_sync_attempts sudah tinggi -> collision asing tetap bisa bump, idempotency key tetap maju', async (t) => {
+    logs = Array.from({ length: 9 }, (_, i) => log(i + 1, DITOLAK))
+    const { hasil, post } = await retryKenaCollision(t, { bp: BP_ASING, attemptAwal: 10 })
+
+    assert.strictEqual(hasil.finalStatus, 'SYNCED')
+    assert.strictEqual(hasil.attempt, 11)
+    assert.deepStrictEqual(post.map((p) => p.key), ['noo-1-attempt-10', 'noo-1-attempt-11'])
+  })
+
+  for (const pesan of [
+    'Sales employee does not exist',
+    "Sales employee doesn't exist",
+    'Group code not exist',
+  ]) {
+    test(`422 "${pesan}" adalah error mapping -> SYNC_FAILED tanpa bump`, async (t) => {
+      process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+      process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+      let postCount = 0
+      t.mock.method(globalThis, 'fetch', async () => {
+        postCount += 1
+        return new Response(JSON.stringify({ code: 'SAP_BUSINESS_ERROR', sap: { code: '-1', message: pesan } }), { status: 422 })
+      })
+      t.mock.method(Customer, 'update', async () => [1])
+      t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+      const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+      assert.strictEqual(hasil.finalStatus, 'SYNC_FAILED')
+      assert.strictEqual(hasil.errorMessage, pesan)
+      assert.strictEqual(postCount, 1)
+    })
+  }
+
+  for (const pesan of ['This entry already exists in the following tables', 'CardCode exists', 'Duplicate CardCode']) {
+    test(`422 "${pesan}" tetap dikenali sebagai collision -> bump`, async (t) => {
+      process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+      process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+      let postCount = 0
+      t.mock.method(globalThis, 'fetch', async () => {
+        postCount += 1
+        return postCount === 1
+          ? new Response(JSON.stringify({ code: 'SAP_BUSINESS_ERROR', sap: { message: pesan } }), { status: 422 })
+          : new Response(JSON.stringify({ name: 'TOKO A' }), { status: 201 })
+      })
+      t.mock.method(Customer, 'update', async () => [1])
+      t.mock.method(NooSyncLog, 'create', async () => ({}))
+
+      const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+      assert.strictEqual(hasil.finalStatus, 'SYNCED')
+      assert.strictEqual(postCount, 2)
+    })
+  }
+
+  test('log dry-run menyimpan penanda dryRun', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    t.mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ dryRun: true, payload: { cardCode: 'ABCJKT001' } }), { status: 200 }))
+    let tersimpan
+    t.mock.method(NooSyncLog, 'create', async (d) => { tersimpan = d })
+
+    await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
+
+    assert.deepStrictEqual(tersimpan.response_body, { dryRun: true, payload: { cardCode: 'ABCJKT001' } })
+  })
+
+})
+
+describe('syncingSudahBasi', () => {
+  const umur = (ms, status = 'SYNCING') => ({
+    sap_sync_status: status,
+    noo_sync_started_at: new Date(Date.now() - ms),
+  })
+
+  test('hanya SYNCING yang lebih tua dari batas', () => {
+    assert.strictEqual(syncingSudahBasi(umur(BATAS_SYNCING_BASI_MS + 1000)), true)
+    assert.strictEqual(syncingSudahBasi(umur(BATAS_SYNCING_BASI_MS - 5000)), false)
+    assert.strictEqual(syncingSudahBasi(umur(BATAS_SYNCING_BASI_MS * 9, 'SYNCED')), false)
+  })
+
+  test('tanpa waktu mulai -> umurnya tidak diketahui, dianggap masih berjalan', () => {
+    assert.strictEqual(syncingSudahBasi({ sap_sync_status: 'SYNCING', noo_sync_started_at: null }), false)
+  })
+
+  test('batasnya jauh di atas durasi terpanjang satu request (3 POST + 2 GET x 15 detik)', () => {
+    assert.ok(BATAS_SYNCING_BASI_MS > 5 * 15000 * 2)
+  })
+})

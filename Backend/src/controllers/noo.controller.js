@@ -1,0 +1,1747 @@
+const { Op, QueryTypes } = require('sequelize')
+
+const {
+    sendError,
+    sendServerError,
+} = require('../utils/response.util')
+
+/**
+ * Brief Task 6 ini merujuk ke `sendLockConflict` seolah ia helper yang
+ * sudah diekspor dari suatu tempat ("check where user.routes.js imports
+ * it from and reuse the same import") -- nyatanya fungsi itu didefinisikan
+ * LOKAL di dalam user.routes.js (tidak di-module.exports, tidak ada di
+ * response.util.js). Mengimpornya dari situ berarti nge-require sebuah
+ * route file dari controller, cuma demi satu helper kecil. Jadi
+ * didefinisikan ulang di sini, PERSIS pola & pesan yang sama (503 +
+ * Retry-After), bukan diimpor dari user.routes.js.
+ */
+const sendLockConflict = (res) => {
+
+    res.set('Retry-After', '1')
+
+    return sendError(
+        res,
+        503,
+        'Sistem sedang memproses perubahan lain pada NOO ini. Silakan coba lagi.'
+    )
+
+}
+
+const {
+    FIELD_ROLES,
+    PLAN_WRITER_ROLES,
+    assertAreaChannelAccess,
+    resolveSubordinateUserIds,
+    ownerWhere,
+    assertWithinSubtree,
+} = require('../utils/access.util')
+
+const {
+    formatCustomerCode,
+    isValidCodeSegment,
+} = require('../utils/customer-code.util')
+
+const {
+    generateCandidateCardCode,
+    cardCodePrefix,
+} = require('../utils/sapCardCode.util')
+
+const {
+    validateCreatePayload,
+    nextSequenceForYear,
+    findUserWithAreas,
+} = require('./customer.controller')
+
+const Customer =
+    require('../models/customer.model')
+
+const Area =
+    require('../models/area.model')
+
+const Channel =
+    require('../models/channel.model')
+
+const CustomerGroup =
+    require('../models/customerGroup.model')
+
+const Class =
+    require('../models/class.model')
+
+const User =
+    require('../models/user.model')
+
+const NooSyncLog =
+    require('../models/nooSyncLog.model')
+
+const db =
+    require('../config/database')
+
+const {
+    withShortLockWait,
+    isLockConflictError,
+} = require('../utils/lock.util')
+
+const {
+    createBusinessPartner,
+    getBusinessPartner,
+    SapGatewayError,
+} = require('../services/sapGateway.service')
+
+// Sama pola dengan CUSTOMER_RELATIONS di customer.controller.js --
+// attributes dibatasi sengaja supaya hash password User tidak pernah
+// ikut terkirim (lihat tests/README.md, bug yang pernah nyata terjadi).
+const NOO_RELATIONS = [
+    { model: Area, attributes: ['id', 'code', 'name'] },
+    { model: Channel, attributes: ['id', 'code', 'name'] },
+    { model: CustomerGroup, attributes: ['id', 'code', 'name'] },
+    { model: User, as: 'NooSubmittedBy', attributes: ['id', 'name'] },
+    { model: User, as: 'NooDecidedBy', attributes: ['id', 'name'] },
+]
+
+// ======================
+// CREATE NOO (New Outlet Order)
+// ======================
+
+// Lokal, bukan diimpor dari customer.controller.js -- konvensi proyek:
+// tiap controller punya konstanta percobaannya sendiri (lihat brief
+// Task 4, Global Constraints).
+const MAX_CODE_ATTEMPTS = 3
+
+// Nilai sah sap_sync_status untuk BARIS NOO, sengaja TANPA 'NOT_SYNCED' --
+// baris ber-status itu adalah customer biasa yang tidak pernah diajukan
+// lewat NOO (lihat Global Constraints Task 5), jadi tidak boleh bisa
+// diminta lewat ?status= juga.
+const NOO_SAP_SYNC_STATUSES = [
+    'PENDING_APPROVAL',
+    'REJECTED',
+    'SYNCING',
+    'SYNC_FAILED',
+    'DRY_RUN',
+    'SYNCED',
+]
+
+/**
+ * Nomor urut TERTINGGI yang sudah dipakai di customers.card_code untuk satu
+ * prefix (3 huruf + kode area), atau 0 kalau belum ada -- pola yang sama
+ * dengan nextSequenceForYear untuk kolom `code`. Titik mulai pencarian
+ * kandidat WAJIB dari sini: mulai dari 001 dengan 3 percobaan berarti
+ * outlet ke-4 dengan prefix+area yang sama tidak akan pernah bisa diajukan
+ * (baris REJECTED juga tetap memegang kodenya).
+ *
+ * @param {string} prefix hasil cardCodePrefix
+ * @returns {Promise<number>}
+ */
+const suffixCardCodeTertinggi = async (prefix) => {
+
+    const rows = await db.query(
+        `SELECT MAX(CAST(SUBSTRING(card_code, :awalSuffix) AS UNSIGNED)) AS maxSuffix
+           FROM customers
+          WHERE LEFT(card_code, :panjangPrefix) = :prefix
+            AND SUBSTRING(card_code, :awalSuffix) REGEXP '^[0-9]+$'`,
+        {
+            replacements: {
+                prefix,
+                panjangPrefix: prefix.length,
+                awalSuffix: prefix.length + 1,
+            },
+            type: QueryTypes.SELECT,
+        }
+    )
+
+    return Number(rows[0]?.maxSuffix || 0)
+
+}
+
+exports.create =
+async (req, res) => {
+
+    try {
+
+        if (!FIELD_ROLES.includes(req.user.role)) {
+            return sendError(
+                res,
+                403,
+                'Hanya role lapangan (MD/SPG/SALES) yang boleh mengajukan New Outlet Order.'
+            )
+        }
+
+        const { errors, values } = validateCreatePayload(req.body)
+
+        if (errors.length > 0) {
+            return sendError(res, 400, errors[0])
+        }
+
+        const user = await findUserWithAreas(req.user.id)
+
+        if (!user) {
+            return sendError(res, 404, 'User tidak ditemukan.')
+        }
+
+        // Invarian yang sama dengan customer.controller.js exports.create
+        // (line ~286-294) dan visit.controller.js -- NOO tetap jalur
+        // pembuatan customer, jadi role dibatasi (RESTRICTED_ROLES) hanya
+        // boleh mengajukan untuk area+channel yang di-assign ke mereka.
+        const ditolak = assertAreaChannelAccess(
+            user,
+            values.areaId,
+            values.channelId
+        )
+
+        if (ditolak) {
+            return sendError(res, ditolak.status, ditolak.message)
+        }
+
+        // Referensi dibutuhkan untuk MEMBENTUK code (SFA) dan card_code
+        // (SAP) -- bukan cuma validasi keberadaan.
+        const [group, area, channel, kelas] = await Promise.all([
+            CustomerGroup.findByPk(values.customerGroupId),
+            Area.findByPk(values.areaId),
+            Channel.findByPk(values.channelId),
+            values.classId ? Class.findByPk(values.classId) : Promise.resolve(null),
+        ])
+
+        if (!group) return sendError(res, 400, 'Customer group tidak ditemukan.')
+        if (!area) return sendError(res, 400, 'Area tidak ditemukan.')
+        if (!channel) return sendError(res, 400, 'Channel tidak ditemukan.')
+        if (values.classId && !kelas) return sendError(res, 400, 'Class tidak ditemukan.')
+
+        if (!group.code) {
+            return sendError(
+                res,
+                400,
+                `Customer group "${group.name}" belum punya kode.`
+            )
+        }
+
+        // formatCustomerCode melempar bila kode bukan huruf A-Z murni.
+        // Diperiksa SEBELUM loop retry supaya sales dapat 400 yang jelas,
+        // bukan 500 opaque -- sama alasan dengan customer.controller.js.
+        const kodeTidakValid = [
+            ['Customer group', group.name, group.code],
+            ['Area', area.name, area.code],
+            ['Channel', channel.name, channel.code],
+        ].find(([, , code]) => !isValidCodeSegment(code))
+
+        if (kodeTidakValid) {
+            const [label, nama, code] = kodeTidakValid
+
+            return sendError(
+                res,
+                400,
+                `Kode ${label} "${nama}" tidak valid (${JSON.stringify(code)}). ` +
+                `Kode hanya boleh huruf A-Z. Hubungi administrator.`
+            )
+        }
+
+        const year = new Date().getFullYear() % 100
+
+        let created = null
+        let lastError = null
+
+        // SATU loop retry untuk DUA kode sekaligus: code (SFA) dan
+        // card_code (kandidat SAP). Tabrakan pada salah satu kolom unique
+        // memicu percobaan berikutnya, yang membaca ulang nomor tertinggi
+        // KEDUANYA. Batas percobaannya hanya untuk balapan submit
+        // bersamaan, bukan untuk menyisir nomor yang sudah terpakai.
+        const prefixCardCode = cardCodePrefix({
+            storeName: values.name,
+            areaCode: area.code,
+        })
+
+        for (let attempt = 1; attempt <= MAX_CODE_ATTEMPTS; attempt++) {
+
+            const sequence = await nextSequenceForYear(year)
+
+            const code = formatCustomerCode({
+                groupCode: group.code,
+                areaCode: area.code,
+                channelCode: channel.code,
+                year,
+                sequence,
+            })
+
+            // generateCandidateCardCode 0-based (attempt 0 -> ...001),
+            // jadi nomor tertinggi N menghasilkan urutan N+1.
+            const cardCode = generateCandidateCardCode({
+                storeName: values.name,
+                areaCode: area.code,
+                attempt: await suffixCardCodeTertinggi(prefixCardCode),
+            })
+
+            try {
+
+                created = await Customer.create({
+                    code,
+                    card_code: cardCode,
+                    sap_sync_status: 'PENDING_APPROVAL',
+                    noo_submitted_by: req.user.id,
+                    noo_submitted_at: new Date(),
+                    name: values.name,
+                    address: values.address,
+                    owner_name: values.ownerName,
+                    phone: values.phone,
+                    latitude: String(values.latitude),
+                    longitude: String(values.longitude),
+                    location_accuracy: values.locationAccuracy,
+                    customer_group_id: values.customerGroupId,
+                    area_id: values.areaId,
+                    channel_id: values.channelId,
+                    class_id: values.classId,
+                })
+
+                break
+
+            } catch (err) {
+
+                lastError = err
+
+                if (err?.name !== 'SequelizeUniqueConstraintError') {
+                    throw err
+                }
+
+                // code dan card_code adalah SATU-SATUNYA kolom unique yang
+                // disentuh insert ini, jadi SequelizeUniqueConstraintError
+                // di sini pasti salah satunya -- tidak ada constraint lain
+                // yang bisa dilanggar baris baru ini.
+                //
+                // err.fields/err.errors[*].path TIDAK dipakai untuk
+                // menyaring field 'code'/'card_code' secara ketat: pada
+                // mysql2, err.fields berisi NAMA INDEX
+                // ({ uniq_customers_card_code: ... }, { uq_customers_code: ... }),
+                // bukan nama kolom -- dibuktikan lewat log server saat
+                // menulis tes ini. Dicocokkan via substring 'code' pada
+                // nama index/field supaya tidak salah menolak collision
+                // yang sah sebagai constraint "lain".
+                const fieldNames = err.fields
+                    ? Object.keys(err.fields)
+                    : (err.errors || []).map(e => e.path)
+
+                const bukanCodeAtauCardCode =
+                    fieldNames.length > 0 &&
+                    fieldNames.every(f => !String(f).toLowerCase().includes('code'))
+
+                if (bukanCodeAtauCardCode) {
+                    throw err
+                }
+
+                // lanjut ke percobaan berikutnya
+            }
+
+        }
+
+        if (!created) {
+
+            console.error('[CREATE NOO] gagal kode unik', lastError)
+
+            return sendError(
+                res,
+                500,
+                'Gagal generate kode unik, coba lagi.'
+            )
+
+        }
+
+        res.status(201).json(created)
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'CREATE NOO')
+
+    }
+
+}
+
+// ======================
+// GET ALL NOO
+// ======================
+
+exports.getAll =
+async (req, res) => {
+
+    try {
+
+        // FIELD_ROLES (pengaju NOO lewat POST /noo) dan PLAN_WRITER_ROLES
+        // (supervisor ke atas) TIDAK BERIRISAN -- tanpa cabang ini, pengaju
+        // tidak akan pernah bisa memantau status pengajuannya sendiri lewat
+        // endpoint mana pun (ditemukan saat mendesain layar status NOO di
+        // mobile). FIELD_ROLES cuma boleh lihat MILIKNYA SENDIRI, bukan
+        // subtree -- subtree tidak relevan buat role ini sama sekali.
+        const adalahPengaju = FIELD_ROLES.includes(req.user.role)
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role) && !adalahPengaju) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh melihat antrean New Outlet Order.'
+            )
+        }
+
+        const where = {
+            // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5)
+            // -- customer biasa yang tidak pernah diajukan lewat NOO tidak
+            // boleh ikut nongol di antrean ini.
+            sap_sync_status: { [Op.ne]: 'NOT_SYNCED' },
+        }
+
+        if (adalahPengaju) {
+            where.noo_submitted_by = req.user.id
+        } else {
+            const ids = await resolveSubordinateUserIds(req.user)
+            Object.assign(where, ownerWhere(ids, 'noo_submitted_by'))
+        }
+
+        if (req.query.status !== undefined) {
+
+            if (!NOO_SAP_SYNC_STATUSES.includes(req.query.status)) {
+                return sendError(
+                    res,
+                    400,
+                    'status tidak valid.'
+                )
+            }
+
+            where.sap_sync_status = req.query.status
+
+        }
+
+        const data = await Customer.findAll({
+            where,
+            include: NOO_RELATIONS,
+            order: [['noo_submitted_at', 'DESC']],
+        })
+
+        res.json(data)
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'GET ALL NOO')
+
+    }
+
+}
+
+// ======================
+// GET NOO BY ID
+// ======================
+
+exports.getById =
+async (req, res) => {
+
+    try {
+
+        // Lihat komentar yang sama di exports.getAll -- FIELD_ROLES boleh
+        // lihat baris ini HANYA kalau dia sendiri pengajunya.
+        const adalahPengaju = FIELD_ROLES.includes(req.user.role)
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role) && !adalahPengaju) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh melihat New Outlet Order.'
+            )
+        }
+
+        const customer = await Customer.findByPk(req.params.id, { include: NOO_RELATIONS })
+
+        // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5) --
+        // diperlakukan sebagai tidak ditemukan, bukan baris NOO biasa.
+        if (!customer || customer.sap_sync_status === 'NOT_SYNCED') {
+            return sendError(
+                res,
+                404,
+                'New Outlet Order tidak ditemukan.'
+            )
+        }
+
+        if (adalahPengaju) {
+
+            if (customer.noo_submitted_by !== req.user.id) {
+                return sendError(res, 403, 'Data ini di luar jangkauan Anda.')
+            }
+
+        } else {
+
+            const ids = await resolveSubordinateUserIds(req.user)
+
+            const gerbang = assertWithinSubtree(ids, customer.noo_submitted_by)
+
+            if (gerbang) {
+                return sendError(res, gerbang.status, gerbang.message)
+            }
+
+        }
+
+        res.json(customer)
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'GET NOO BY ID')
+
+    }
+
+}
+
+// ======================
+// DECIDE (APPROVE / REJECT) + RETRY SYNC -- sinkron ke SAP BusinessPartner
+// ======================
+
+/**
+ * Status NOO yang boleh diajukan retry sinkron ulang.
+ */
+const RETRYABLE_SAP_SYNC_STATUSES = ['SYNC_FAILED', 'DRY_RUN']
+
+/**
+ * Umur minimum SYNCING sebelum dianggap yatim. Satu request paling lama
+ * ~75 detik di gateway (3 POST + 2 GET x 15 detik); 10 menit memberi
+ * kelonggaran besar supaya sinkron yang MASIH berjalan tidak pernah
+ * direbut -- itu akan mengirim dua POST untuk outlet yang sama.
+ */
+const BATAS_SYNCING_BASI_MS = 10 * 60 * 1000
+
+/**
+ * SYNCING yang ditinggal mati prosesnya (mis. `pm2 restart` saat deploy di
+ * tengah panggilan gateway). Tanpa ini baris itu hanya bisa dipulihkan lewat
+ * SQL manual. Dipilih berbasis umur, bukan disapu saat startup: sapuan
+ * startup salah begitu ada dua proses backend pada database yang sama.
+ *
+ * Tanpa waktu mulai umurnya tidak diketahui -> dianggap masih berjalan.
+ *
+ * @param {{sap_sync_status:string, noo_sync_started_at:Date|null}} customer
+ * @returns {boolean}
+ */
+const syncingSudahBasi = (customer) =>
+    customer.sap_sync_status === 'SYNCING' &&
+    customer.noo_sync_started_at != null &&
+    Date.now() - new Date(customer.noo_sync_started_at).getTime() > BATAS_SYNCING_BASI_MS
+
+/**
+ * Idempotency-Key yang dikirim ke gateway SAP, format PERSIS
+ * `noo-{customerId}-attempt-{attempt}` -- `attempt` adalah nilai
+ * `noo_sync_attempts` SETELAH increment, bukan sebelum. Gateway
+ * mengandalkan string ini untuk menolak duplikat permintaan yang sama,
+ * jadi dua attempt (misal percobaan ulang setelah collision card_code)
+ * WAJIB menghasilkan key yang berbeda.
+ *
+ * @param {number|string} customerId
+ * @param {number} attempt
+ * @returns {string}
+ */
+const buildIdempotencyKey = (customerId, attempt) =>
+    `noo-${customerId}-attempt-${attempt}`
+
+/**
+ * Bentuk body `POST /sap/business-partners`, MURNI -- tidak menyentuh
+ * database sama sekali. Dites langsung tanpa DB di
+ * tests/unit/noo.controller.test.js.
+ *
+ * shipTo dan billTo SENGAJA array yang sama persis (brief: "billTo:
+ * [sama]") -- NOO tidak membedakan alamat tagih/kirim, keduanya diisi
+ * dari alamat customer yang sama.
+ *
+ * @param {{card_code:string,name:string,address:string,phone:string}} customer
+ * @param {{channel:object, area:object, customerGroup:object, submitter:object}} refs
+ * @returns {object}
+ */
+const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, submitter }) => {
+
+    const alamat = [{
+        code: customer.card_code,
+        street: customer.address,
+        country: 'ID',
+    }]
+
+    return {
+        cardCode: customer.card_code,
+        name: customer.name,
+        groupCode: channel.sap_group_code,
+        phone: customer.phone,
+        shipTo: alamat,
+        billTo: alamat,
+        udf: {
+            U_IDU_CC_CHANNEL: channel.code,
+            U_IDU_CC_GRPCUST: customerGroup.code,
+            U_IDU_CC_SALESMAN: submitter.sap_slpcode,
+            U_IDU_AREA: area.code,
+        },
+    }
+
+}
+
+/**
+ * Menulis 1 baris NooSyncLog untuk SATU hasil panggilan gateway --
+ * sukses, gagal (hasil.ok === false), ATAUPUN throw (SapGatewayError
+ * jaringan/timeout). Dipanggil persis sekali per percobaan di dalam
+ * jalankanSinkronKeSap, termasuk tiap percobaan ulang akibat collision
+ * card_code -- jadi riwayat lengkap tiap attempt tetap tercatat.
+ *
+ * TIDAK PERNAH melempar (Critical 2 review) -- gagal mencatat log (mis.
+ * `sap_code`/`gateway_request_id` kepanjangan buat kolomnya, DB lagi
+ * bermasalah) BUKAN alasan buat gagal menginterpretasikan hasil gateway
+ * yang SUDAH TERJADI. Gagal di sini cuma di-console.error, panggilan
+ * dianggap tetap lanjut seperti biasa dengan baris log yang hilang.
+ *
+ * @param {object} params
+ */
+const catatSyncLog = async ({ customerId, attempt, payload, hasil, errJaringan }) => {
+
+    try {
+
+        await NooSyncLog.create({
+            customer_id: customerId,
+            attempt_number: attempt,
+            request_payload: payload,
+            response_status: hasil ? hasil.status : null,
+            // Dry-run ditandai eksplisit: status 2xx-nya sama dengan sukses
+            // sungguhan, dan mungkinSampaiSap harus bisa membedakannya.
+            response_body: hasil?.dryRun
+                ? { dryRun: true, payload: hasil.data }
+                : (hasil?.data ?? hasil?.error ?? null),
+            sap_code: hasil?.error?.sap?.code ?? hasil?.error?.code ?? null,
+            sap_message:
+                hasil?.error?.sap?.message ??
+                hasil?.error?.message ??
+                (errJaringan ? errJaringan.message : null),
+            gateway_request_id: hasil?.requestId ?? null,
+            created_at: new Date(),
+        })
+
+    } catch (err) {
+
+        console.error('[NOO SYNC LOG] gagal menulis log (diabaikan, tidak memblokir hasil sinkron)', err)
+
+    }
+
+}
+
+/**
+ * Status HTTP yang PASTI berarti attempt itu tidak membuat BusinessPartner.
+ * Selain ini (5xx, 408, 409, tanpa respons, 2xx bukan dry-run) dianggap
+ * mungkin sampai SAP.
+ */
+const STATUS_PASTI_DITOLAK = [400, 401, 403, 404, 422, 429]
+
+/**
+ * Kolom JSON dibaca sebagai objek di MySQL tapi bisa berupa string di
+ * MariaDB (JSON = LONGTEXT). Yang tidak bisa diurai dianggap tidak ada.
+ */
+const bacaKolomJson = (nilai) => {
+
+    if (typeof nilai !== 'string') {
+        return nilai ?? null
+    }
+
+    try {
+        return JSON.parse(nilai)
+    } catch {
+        return null
+    }
+
+}
+
+/**
+ * Apakah attempt pada baris log ini MUNGKIN sudah membuat BusinessPartner di
+ * SAP? `false` hanya untuk penolakan pasti dan dry-run.
+ *
+ * @param {{response_status:number|null, response_body:any}} log
+ * @returns {boolean}
+ */
+const mungkinSampaiSap = (log) => {
+
+    if (STATUS_PASTI_DITOLAK.includes(log.response_status)) {
+        return false
+    }
+
+    return bacaKolomJson(log.response_body)?.dryRun !== true
+
+}
+
+/**
+ * Riwayat attempt dari request-request SEBELUMNYA, sebagai bukti apakah NOO
+ * ini sendiri yang mungkin membuat sebuah CardCode di SAP. Attempt di dalam
+ * request yang sedang berjalan tidak perlu ikut: loop hanya berlanjut
+ * setelah 422, jadi semuanya penolakan pasti.
+ *
+ * Penulisan log best-effort (catatSyncLog) dan proses bisa mati sebelum
+ * log ditulis, jadi nomor attempt yang tidak punya log dilaporkan sebagai
+ * `adaLogHilang` -- itu "tidak tahu", bukan "tidak pernah terjadi".
+ *
+ * @param {number} customerId
+ * @param {number} attemptAwal attempt pertama milik request ini
+ * @returns {Promise<{payloadMungkinSampai:object[], adaLogHilang:boolean}>}
+ */
+const bacaRiwayatSync = async (customerId, attemptAwal) => {
+
+    if (attemptAwal <= 1) {
+        return { payloadMungkinSampai: [], adaLogHilang: false }
+    }
+
+    let logs = []
+
+    try {
+
+        logs = await NooSyncLog.findAll({
+            where: {
+                customer_id: customerId,
+                attempt_number: { [Op.lt]: attemptAwal },
+            },
+        })
+
+    } catch (err) {
+
+        // Semua attempt jadi "log hilang" di bawah -> tidak pernah bump.
+        console.error('[NOO SYNC LOG] gagal membaca riwayat', err)
+
+    }
+
+    const tercatat = new Set()
+    const payloadMungkinSampai = []
+
+    for (const log of logs) {
+
+        const payload = bacaKolomJson(log.request_payload)
+
+        // Tanpa cardCode, attempt ini tidak bisa dipasangkan ke kode mana
+        // pun -- sama saja dengan tidak tercatat.
+        if (!payload?.cardCode) {
+            continue
+        }
+
+        tercatat.add(log.attempt_number)
+
+        if (mungkinSampaiSap(log)) {
+            payloadMungkinSampai.push(payload)
+        }
+
+    }
+
+    let adaLogHilang = false
+
+    for (let n = 1; n < attemptAwal; n++) {
+        if (!tercatat.has(n)) adaLogHilang = true
+    }
+
+    return { payloadMungkinSampai, adaLogHilang }
+
+}
+
+/** Kosong/spasi doang = TIDAK ADA data, sama seperti null. */
+const teksRapi = (s) => String(s ?? '').trim().toUpperCase()
+
+const hanyaDigit = (s) => String(s ?? '').replace(/\D/g, '')
+
+/**
+ * Membandingkan BusinessPartner di SAP dengan satu payload POST kita:
+ *  - `'FOREIGN'` -- salesman ATAU nama terisi di kedua sisi dan beda.
+ *  - `'OWN'`     -- salesman DAN nama terisi di kedua sisi dan cocok.
+ *    Dengan `wajibKontak`, telepon (atau alamat kalau telepon tidak bisa
+ *    dibandingkan) juga harus cocok.
+ *  - `'UNKNOWN'` -- selain itu. Telepon/alamat yang beda TIDAK pernah jadi
+ *    bukti FOREIGN.
+ *
+ * @param {object} bp data dari getBusinessPartner
+ * @param {object} payload hasil buildBusinessPartnerPayload
+ * @param {{wajibKontak:boolean}} opsi
+ * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
+ */
+const bandingkanBpDenganPayload = (bp, payload, { wajibKontak }) => {
+
+    // true = cocok, false = beda, null = tidak bisa dibandingkan.
+    const cocok = (a, b) => (a && b ? a === b : null)
+
+    const salesman = cocok(
+        teksRapi(bp.udf?.U_IDU_CC_SALESMAN),
+        teksRapi(payload.udf?.U_IDU_CC_SALESMAN)
+    )
+    const nama = cocok(teksRapi(bp.name), teksRapi(payload.name))
+
+    if (salesman === false || nama === false) {
+        return 'FOREIGN'
+    }
+
+    if (!salesman || !nama) {
+        return 'UNKNOWN'
+    }
+
+    if (!wajibKontak) {
+        return 'OWN'
+    }
+
+    const kontak =
+        cocok(hanyaDigit(bp.phone), hanyaDigit(payload.phone)) ??
+        cocok(teksRapi(bp.shipTo?.[0]?.street), teksRapi(payload.shipTo?.[0]?.street))
+
+    return kontak ? 'OWN' : 'UNKNOWN'
+
+}
+
+/**
+ * Apakah BusinessPartner `bp` yang sudah memegang CardCode kita di SAP
+ * dibuat oleh NOO ini sendiri (attempt sebelumnya sukses di SAP tapi
+ * responsnya tidak pernah sampai)? Salah menjawab FOREIGN berarti bump ke
+ * kode baru dan BusinessPartner DOBEL -- Anti-Goal spec.
+ *
+ * Dibandingkan dengan payload yang BENAR-BENAR DIKIRIM waktu itu
+ * (noo_sync_logs), bukan data customer sekarang: nama/telepon/alamat dan
+ * sap_slpcode submitter bisa diedit selagi baris SYNC_FAILED, dan BP di SAP
+ * tetap memuat data lama.
+ *
+ * Attempt tak pasti yang tercatat untuk CardCode ini sudah jadi bukti kuat,
+ * jadi salesman+nama cocok cukup buat OWN (telepon/alamat opsional di NOO).
+ * Kalau ada attempt tanpa log, isi yang terkirim tidak diketahui: payload
+ * sekarang boleh membuktikan OWN dengan syarat ketat, tapi perbedaan TIDAK
+ * PERNAH dibaca FOREIGN.
+ *
+ * @param {object} bp data dari getBusinessPartner
+ * @param {{payloadMungkinSampai:object[], adaLogHilang:boolean}} bukti sudah disaring untuk CardCode ini
+ * @param {object} payloadSekarang
+ * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
+ */
+const kemungkinanMilikSendiri = (bp, bukti, payloadSekarang) => {
+
+    const hasil = bukti.payloadMungkinSampai.map(
+        (payload) => bandingkanBpDenganPayload(bp, payload, { wajibKontak: false })
+    )
+
+    if (hasil.includes('OWN')) {
+        return 'OWN'
+    }
+
+    if (bukti.adaLogHilang) {
+        return bandingkanBpDenganPayload(bp, payloadSekarang, { wajibKontak: true }) === 'OWN'
+            ? 'OWN'
+            : 'UNKNOWN'
+    }
+
+    // Harus beda dari SEMUA payload yang mungkin sampai, bukan salah satu.
+    return hasil.length > 0 && hasil.every((h) => h === 'FOREIGN')
+        ? 'FOREIGN'
+        : 'UNKNOWN'
+
+}
+
+/**
+ * HEURISTIK COLLISION CARD_CODE -- BELUM DIVALIDASI lawan pesan error SAP
+ * asli (lihat spec "What's left to the builder"). Asumsi sementara: 422
+ * dengan pesan "exists"/"sudah ada"/"duplicate". Bentuk negatifnya ("Sales
+ * employee does not exist") adalah error mapping, bukan collision, jadi
+ * dibuang dulu sebelum dicocokkan. Kalau asumsinya salah, baris jatuh ke
+ * SYNC_FAILED biasa -- gagalnya AMAN, cuma kurang otomatis.
+ *
+ * @param {number} status
+ * @param {string} pesan
+ * @returns {boolean}
+ */
+const kemungkinanCollisionCardCode = (status, pesan) =>
+    status === 422 &&
+    /\bexists?\b|sudah ada|duplicate/i.test(
+        pesan.replace(/(?:not|n['\u2019]t|never|no longer)\s+(?:yet\s+)?exists?\b/gi, '')
+    )
+
+/**
+ * Badan "panggil gateway dan interpretasikan hasilnya", DIPAKAI BERSAMA
+ * oleh exports.decide (jalur APPROVE) dan exports.retrySync -- bukan
+ * disalin dua kali (lihat brief Step 7). TIDAK membuka transaksi apa
+ * pun di sini: baris customer SUDAH di-set ke 'SYNCING' dan lock-nya
+ * SUDAH dilepas oleh transaksi pertama milik pemanggil SEBELUM fungsi
+ * ini dipanggil -- sesuai spec, supaya panggilan HTTP yang bisa
+ * berdetik-detik ke gateway tidak menahan koneksi pool lewat transaksi
+ * terbuka.
+ *
+ * Mengembalikan deskripsi hasil akhir (TIDAK menulis apa pun ke tabel
+ * customers) -- penulisan status akhir adalah tanggung jawab transaksi
+ * KEDUA milik pemanggil, supaya pemanggil bisa re-cek
+ * `sap_sync_status === 'SYNCING'` tepat sebelum menulis.
+ *
+ * @param {object} customer instance Customer (sudah SYNCING)
+ * @param {{channel:object, area:object, customerGroup:object, submitter:object}} refs
+ * @param {number} attemptAwal noo_sync_attempts SETELAH increment pertama
+ * @param {{id:number}} aktor req.user -- dikirim sebagai X-Client-User
+ * @returns {Promise<{finalStatus:'SYNCED'|'DRY_RUN'|'SYNC_FAILED', cardCode:string, attempt:number, errorMessage?:string, requestId?:string|null}>}
+ */
+const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
+
+    let attempt = attemptAwal
+    let cardCode = customer.card_code
+
+    // Dihitung per request, TERPISAH dari `attempt` (noo_sync_attempts):
+    // yang itu pencacah seumur hidup baris untuk Idempotency-Key dan tidak
+    // pernah reset, jadi memakainya sebagai batas bump membuat baris yang
+    // sudah beberapa kali di-retry tidak akan pernah bisa bump lagi.
+    let jumlahPost = 0
+
+    // Dibaca sekali, hanya kalau memang ada collision.
+    let riwayat = null
+
+    // Nomor urut TERTINGGI yang sudah dicoba request ini, supaya kandidat
+    // yang baru saja tertabrak tidak diulang.
+    let suffixTertinggiDicoba = 0
+
+    /**
+     * Mencari kandidat card_code BERIKUTNYA yang tersedia secara LOKAL
+     * (tidak dipegang baris customer lain) dan menulisnya ke DB bersama
+     * `noo_sync_attempts`. Mulai dari nomor tertinggi yang ada di tabel
+     * (baris ini sendiri termasuk di dalamnya); MAX_CODE_ATTEMPTS percobaan
+     * hanya untuk balapan dengan request lain.
+     *
+     * SequelizeUniqueConstraintError TIDAK BOLEH propagate ke luar
+     * jalankanSinkronKeSap (Critical 1 review).
+     *
+     * @param {number} attemptBaru
+     * @returns {Promise<string|null>} cardCode baru yang BERHASIL ditulis, atau null kalau semua percobaan tertabrak index unik lokal.
+     */
+    const bumpKeKandidatBerikutnya = async (attemptBaru) => {
+
+        const sumber = { storeName: customer.name, areaCode: refs.area.code }
+        const prefix = cardCodePrefix(sumber)
+
+        // Dari kode baris ini sendiri juga, bukan hanya hasil query --
+        // kandidat baru tidak boleh pernah mundur ke nomor yang baru
+        // ditolak. Prefix-nya bisa beda kalau nama outlet diedit sejak
+        // diajukan; melompati beberapa nomor tidak merugikan.
+        const [ekor] = String(cardCode ?? '').match(/\d+$/) || []
+
+        suffixTertinggiDicoba = Math.max(suffixTertinggiDicoba, Number(ekor || 0))
+
+        for (let percobaanLokal = 0; percobaanLokal < MAX_CODE_ATTEMPTS; percobaanLokal++) {
+
+            const suffixTertinggi = Math.max(
+                suffixTertinggiDicoba,
+                await suffixCardCodeTertinggi(prefix)
+            )
+
+            // 0-based: attempt N -> urutan N+1.
+            const kandidat = generateCandidateCardCode({ ...sumber, attempt: suffixTertinggi })
+
+            suffixTertinggiDicoba = suffixTertinggi + 1
+
+            try {
+
+                // Update non-transaksional, SENGAJA: baris ini sudah
+                // 'SYNCING' (dijaga oleh transaksi pertama pemanggil),
+                // jadi tidak ada request lain yang lolos pemeriksaan
+                // status untuk ikut menyentuhnya -- row-lock di sini
+                // hanya menambah round-trip tanpa mengubah keamanan
+                // konkurensinya.
+                await Customer.update(
+                    { noo_sync_attempts: attemptBaru, card_code: kandidat },
+                    { where: { id: customer.id } }
+                )
+
+                return kandidat
+
+            } catch (err) {
+
+                if (err?.name !== 'SequelizeUniqueConstraintError') {
+                    throw err
+                }
+
+                // Direbut baris customer LAIN di antara baca dan tulis --
+                // lanjut ke nomor berikutnya.
+
+            }
+
+        }
+
+        return null
+
+    }
+
+    for (;;) {
+
+        const payloadCustomer = {
+            card_code: cardCode,
+            name: customer.name,
+            address: customer.address,
+            phone: customer.phone,
+        }
+
+        const payload = buildBusinessPartnerPayload(payloadCustomer, refs)
+        const idempotencyKey = buildIdempotencyKey(customer.id, attempt)
+
+        jumlahPost += 1
+
+        let hasil = null
+        let errJaringan = null
+
+        try {
+
+            hasil = await createBusinessPartner(payload, {
+                idempotencyKey,
+                clientUser: String(aktor?.id ?? ''),
+                clientRef: `NOO-${customer.id}`,
+            })
+
+        } catch (err) {
+
+            // sapGateway.service.js HANYA throw SapGatewayError untuk
+            // kegagalan jaringan/timeout sungguhan (lihat kontrak di
+            // berkas itu) -- error lain (business/HTTP) datang sebagai
+            // {ok:false,...}, bukan throw. Error non-SapGatewayError di
+            // sini adalah bug, bukan kegagalan gateway, jadi dilempar
+            // lagi supaya ketahuan sebagai 500, bukan disamarkan jadi
+            // SYNC_FAILED.
+            if (!(err instanceof SapGatewayError)) {
+                throw err
+            }
+
+            errJaringan = err
+
+        }
+
+        await catatSyncLog({
+            customerId: customer.id,
+            attempt,
+            payload,
+            hasil,
+            errJaringan,
+        })
+
+        if (errJaringan) {
+
+            // Timeout/koneksi gagal -> SYNC_FAILED (retryable lewat
+            // retry-sync), BUKAN dibiarkan menggantung di SYNCING --
+            // lihat Review Focus #5.
+            return {
+                finalStatus: 'SYNC_FAILED',
+                cardCode,
+                attempt,
+                errorMessage: errJaringan.message,
+                requestId: null,
+            }
+
+        }
+
+        if (hasil.ok && !hasil.dryRun) {
+
+            return {
+                finalStatus: 'SYNCED',
+                cardCode: hasil.data?.cardCode || cardCode,
+                attempt,
+                requestId: hasil.requestId,
+            }
+
+        }
+
+        if (hasil.ok && hasil.dryRun) {
+
+            // dryRun TIDAK PERNAH jadi SYNCED -- lihat Review Focus #3.
+            return {
+                finalStatus: 'DRY_RUN',
+                cardCode,
+                attempt,
+                requestId: hasil.requestId,
+            }
+
+        }
+
+        // hasil.ok === false dari sini ke bawah.
+        const pesanError = hasil.error?.sap?.message || hasil.error?.message || ''
+
+        if (kemungkinanCollisionCardCode(hasil.status, pesanError)) {
+
+            // Important 1 review (Anti-Goal spec: "klik dobel atau retry
+            // jaringan TIDAK BOLEH bikin BusinessPartner dobel di SAP"):
+            // SEBELUM memperlakukan ini sebagai collision genuine yang
+            // perlu bump ke CardCode baru, cek dulu apakah BP yang SAP
+            // bilang "sudah ada" itu justru milik NOO ini SENDIRI dari
+            // attempt sebelumnya (client timeout padahal SAP-nya sukses).
+            //
+            // TIDAK digate oleh batas bump: ini pemeriksaan fakta yang bisa
+            // menyelesaikan baris jadi SYNCED di percobaan mana pun.
+            riwayat ??= await bacaRiwayatSync(customer.id, attemptAwal)
+
+            const bukti = {
+                payloadMungkinSampai: riwayat.payloadMungkinSampai.filter(
+                    (p) => p.cardCode === cardCode
+                ),
+                adaLogHilang: riwayat.adaLogHilang,
+            }
+
+            // Semua attempt sebelumnya tercatat dan tidak satu pun untuk
+            // CardCode ini yang mungkin sampai SAP -> BP itu mustahil
+            // buatan NOO ini, tidak perlu ditanyakan ke SAP. Attempt
+            // pertama selalu masuk sini.
+            const mustahilMilikSendiri =
+                bukti.payloadMungkinSampai.length === 0 && !bukti.adaLogHilang
+
+            let bpCheck = null
+            let bpCheckError = null
+
+            if (!mustahilMilikSendiri) {
+
+                try {
+
+                    bpCheck = await getBusinessPartner(cardCode)
+
+                } catch (err) {
+
+                    if (!(err instanceof SapGatewayError)) {
+                        throw err
+                    }
+
+                    bpCheckError = err
+
+                }
+
+            }
+
+            const statusKepemilikan =
+                (!bpCheckError && bpCheck?.ok && bpCheck.data)
+                    ? kemungkinanMilikSendiri(bpCheck.data, bukti, payload)
+                    : null
+
+            if (statusKepemilikan === 'OWN') {
+
+                return {
+                    finalStatus: 'SYNCED',
+                    cardCode,
+                    attempt,
+                    requestId: hasil.requestId,
+                }
+
+            }
+
+            // "Aman di-bump" HANYA kalau ada BUKTI POSITIF CardCode ini
+            // BUKAN milik NOO ini sendiri -- bukan sekadar "gagal
+            // dikonfirmasi OWN":
+            //  - riwayat membuktikan mustahil (lihat di atas), ATAU
+            //  - GET EKSPLISIT bilang TIDAK ADA (404 -- dicek lewat
+            //    `status`, karena non-2xx APA PUN masuk {ok:false}), ATAU
+            //  - BP-nya terbukti 'FOREIGN'.
+            // SETIAP hasil lain (gagal jaringan verifikasi, {ok:false}
+            // dengan status SELAIN 404, ATAU 'UNKNOWN') berhenti di
+            // SYNC_FAILED, tidak ditebak.
+            const terbuktiBukanMilikSendiri =
+                mustahilMilikSendiri ||
+                (!bpCheckError && !!bpCheck && !bpCheck.ok && bpCheck.status === 404) ||
+                statusKepemilikan === 'FOREIGN'
+
+            if (terbuktiBukanMilikSendiri && jumlahPost < MAX_CODE_ATTEMPTS) {
+
+                const kandidatBaru = await bumpKeKandidatBerikutnya(attempt + 1)
+
+                if (kandidatBaru === null) {
+
+                    // Budget kandidat lokal (MAX_CODE_ATTEMPTS percobaan)
+                    // habis karena tertabrak index unik lokal berkali-kali
+                    // -- menyerah, retryable manual lewat retry-sync.
+                    return {
+                        finalStatus: 'SYNC_FAILED',
+                        cardCode,
+                        attempt,
+                        errorMessage:
+                            'Tidak ada kandidat CardCode baru yang tersedia (semua tertabrak index unik lokal) setelah beberapa percobaan.',
+                        requestId: hasil.requestId,
+                        httpStatus: hasil.status,
+                    }
+
+                }
+
+                // Baru dinaikkan setelah kandidatnya benar-benar tertulis:
+                // nomor attempt yang tidak pernah di-POST tidak akan punya
+                // log, dan bacaRiwayatSync membacanya sebagai log hilang.
+                attempt += 1
+                cardCode = kandidatBaru
+
+                continue
+
+            }
+
+            if (bpCheckError) {
+
+                // Tidak bisa dipastikan sama sekali (gagal jaringan saat
+                // verifikasi) -- TIDAK menebak ke arah mana pun. Bump ke
+                // CardCode baru di sini BERISIKO bikin BP dobel kalau
+                // ternyata collision ini memang punya sendiri; mengaku
+                // SYNCED tanpa bukti juga berisiko salah. Berhenti,
+                // SYNC_FAILED, bisa diulang lewat retry-sync setelah
+                // jaringan pulih.
+                return {
+                    finalStatus: 'SYNC_FAILED',
+                    cardCode,
+                    attempt,
+                    errorMessage:
+                        `Gagal memverifikasi apakah CardCode ${cardCode} sudah ada di SAP karena BP ini sendiri sebelum menganggapnya collision baru (mencegah BusinessPartner dobel): ${bpCheckError.message}`,
+                    requestId: null,
+                }
+
+            }
+
+            if (!terbuktiBukanMilikSendiri) {
+
+                // Dua kemungkinan di sini, keduanya TIDAK aman di-bump
+                // maupun diakui SYNCED:
+                //  - bpCheck balas {ok:false} dengan status SELAIN 404
+                //    (mis. 429/500/502/503/401/403) -- gateway gagal
+                //    menjawab pertanyaan "ini punya siapa", bukan menjawab
+                //    "tidak ada".
+                //  - bpCheck balas data BP sungguhan TAPI
+                //    kemungkinanMilikSendiri mengembalikan 'UNKNOWN' -- ada
+                //    attempt tanpa log yang datanya tidak cocok penuh, ATAU
+                //    respons BP tidak punya field identitas -- tidak
+                //    terbukti milik sendiri, TAPI juga tidak terbukti bukan.
+                //    retry-sync saja tidak mengubah jawaban ini; perlu
+                //    dicek langsung di SAP.
+                // Diam-diam menganggap salah satu dari ini "aman di-bump"
+                // adalah PERSIS pelanggaran Anti-Goal yang mau dicegah
+                // fungsi ini -- berhenti, SYNC_FAILED.
+                return {
+                    finalStatus: 'SYNC_FAILED',
+                    cardCode,
+                    attempt,
+                    errorMessage:
+                        statusKepemilikan === 'UNKNOWN'
+                            ? `Tidak bisa memastikan apakah CardCode ${cardCode} di SAP adalah milik NOO ini sendiri atau outlet lain (data identitas atau riwayat sinkron tidak cukup) -- cek langsung di SAP; dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`
+                            : `Tidak bisa memastikan status CardCode ${cardCode} di SAP (verifikasi membalas status ${bpCheck?.status ?? 'tidak diketahui'}, bukan "tidak ditemukan") -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`,
+                    requestId: hasil.requestId,
+                    httpStatus: hasil.status,
+                }
+
+            }
+
+            // terbuktiBukanMilikSendiri true TAPI jatah POST request ini
+            // sudah habis -- jatuh ke return generik di bawah. retry-sync
+            // berikutnya dapat jatah baru.
+
+        }
+
+        return {
+            finalStatus: 'SYNC_FAILED',
+            cardCode,
+            attempt,
+            errorMessage: pesanError || 'Gagal sinkron ke SAP.',
+            requestId: hasil.requestId,
+            httpStatus: hasil.status,
+        }
+
+    }
+
+}
+
+/**
+ * Transaksi KEDUA yang sama persis dipakai exports.decide (jalur
+ * APPROVE) dan exports.retrySync untuk menulis hasil akhir
+ * jalankanSinkronKeSap ke baris customer. Row-lock lagi (BUKAN
+ * melanjutkan transaksi pertama yang sudah commit) dan re-cek
+ * `sap_sync_status === 'SYNCING'` SEBELUM menulis -- penjaga dari
+ * request lain yang entah bagaimana sempat menyentuh baris ini di
+ * antara kedua transaksi (lihat Review Focus #1).
+ *
+ * @param {number} customerId
+ * @param {object} channel dipakai untuk sap_group_code saat SYNCED
+ * @param {{finalStatus:string, cardCode:string, attempt:number}} hasilSinkron
+ * @returns {Promise<{status:number,message:string}|{data:object}>}
+ */
+const tulisHasilSinkron = (customerId, channel, hasilSinkron) =>
+
+    db.transaction(withShortLockWait(async (t) => {
+
+        const row = await Customer.findByPk(customerId, {
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+        })
+
+        if (!row || row.sap_sync_status !== 'SYNCING') {
+            return {
+                status: 409,
+                message: 'Status NOO berubah di tengah proses sinkron ke SAP.',
+            }
+        }
+
+        const update = {
+            sap_sync_status: hasilSinkron.finalStatus,
+            noo_sync_attempts: hasilSinkron.attempt,
+            card_code: hasilSinkron.cardCode,
+        }
+
+        if (hasilSinkron.finalStatus === 'SYNCED') {
+            update.sap_group_code = channel.sap_group_code
+        }
+
+        await row.update(update, { transaction: t })
+
+        return { data: row }
+
+    }))
+
+/**
+ * Me-resolve channel/area/customerGroup/submitter untuk satu baris NOO
+ * dan memeriksa pemetaan SAP wajibnya, DI DALAM transaksi row-lock yang
+ * sama -- dipakai bersama oleh exports.decide (APPROVE) dan
+ * exports.retrySync supaya pemeriksaan pemetaannya tidak bercabang beda
+ * antara dua jalur (lihat Review Focus #4: gagal di sini TIDAK BOLEH
+ * mengubah apa pun pada baris customer).
+ *
+ * @param {object} customer instance Customer (sudah di-lock caller)
+ * @param {object} t transaksi Sequelize aktif
+ * @returns {Promise<{status:number,message:string}|{refs:object}>}
+ */
+const resolveSapRefs = async (customer, t) => {
+
+    const [channel, area, customerGroup, submitter] = await Promise.all([
+        Channel.findByPk(customer.channel_id, { transaction: t }),
+        Area.findByPk(customer.area_id, { transaction: t }),
+        CustomerGroup.findByPk(customer.customer_group_id, { transaction: t }),
+        User.findByPk(customer.noo_submitted_by, { transaction: t }),
+    ])
+
+    // SEMUA pengecekan di bawah ini SEBELUM increment attempt / ubah
+    // status apa pun -- lihat Review Focus #4. Baris customer masih utuh
+    // di PENDING_APPROVAL (atau SYNC_FAILED/DRY_RUN untuk retry) kalau
+    // salah satu gagal, supaya supervisor bisa langsung ulangi begitu
+    // admin membenahi datanya, tanpa data NOO yang hilang/berubah.
+    //
+    // area/customerGroup TIDAK PERNAH null untuk NOO yang dibuat lewat
+    // POST /api/noo (exports.create mewajibkan keduanya ada) -- tapi
+    // baris yang id-nya sudah tidak valid lagi (dihapus manual lewat SQL)
+    // tetap harus dicek di sini (Critical 2 review): tanpa ini,
+    // buildBusinessPartnerPayload melempar TypeError membaca `.code`
+    // pada null, SETELAH baris sudah di-set SYNCING oleh transaksi
+    // pertama -- jaring pengaman safety-net (lihat prosesSinkronDanRespon)
+    // akan menangkapnya juga, tapi gagal DI SINI (sebelum SYNCING sama
+    // sekali) jauh lebih bersih buat supervisor: NOO tetap utuh, bukan
+    // berakhir SYNC_FAILED yang kesannya gateway yang salah.
+    if (!area) {
+        return {
+            status: 400,
+            message: 'area NOO ini tidak ditemukan, hubungi admin',
+        }
+    }
+
+    if (!customerGroup) {
+        return {
+            status: 400,
+            message: 'customer group NOO ini tidak ditemukan, hubungi admin',
+        }
+    }
+
+    if (!channel || channel.sap_group_code == null) {
+        return {
+            status: 400,
+            message: 'channel belum dipetakan ke SAP, hubungi admin',
+        }
+    }
+
+    if (!submitter || submitter.sap_slpcode == null) {
+        return {
+            status: 400,
+            message: 'akun sales belum ada SlpCode SAP, hubungi admin',
+        }
+    }
+
+    return { refs: { channel, area, customerGroup, submitter } }
+
+}
+
+/**
+ * Response body sukses untuk APPROVE/retry-sync -- menyertakan status
+ * sinkron akhir dan (kalau gagal) pesan error gateway + requestId,
+ * sesuai brief Step 6: "Response ke klien: status akhir + pesan error
+ * gateway (termasuk requestId) kalau gagal."
+ *
+ * HTTP status TETAP 200: decide/retry-sync-nya sendiri BERHASIL
+ * diproses (baris customer valid ditulis) walau hasil sinkron ke SAP-
+ * nya gagal -- client membaca sukses/gagalnya dari field `sapSync`,
+ * bukan dari HTTP status, supaya tidak rancu dengan 4xx/5xx milik
+ * endpoint itu sendiri (role/validasi/lock).
+ */
+const bentukResponseSinkron = (row, hasilSinkron) => ({
+    data: row,
+    sapSync: {
+        status: hasilSinkron.finalStatus,
+        error: hasilSinkron.finalStatus === 'SYNC_FAILED'
+            ? (hasilSinkron.errorMessage || 'Gagal sinkron ke SAP.')
+            : null,
+        requestId: hasilSinkron.requestId ?? null,
+    },
+})
+
+/**
+ * Bagian SETELAH transaksi pertama commit, dipakai BERSAMA oleh
+ * exports.decide (jalur APPROVE) dan exports.retrySync: panggil
+ * gateway (jalankanSinkronKeSap), tulis hasil akhir (tulisHasilSinkron),
+ * lalu balas ke klien.
+ *
+ * SATU jaring pengaman (try/catch terluar) buat KEDUANYA (Critical 2
+ * review) -- apa pun yang gagal di jalur ini (error tak terduga di
+ * jalankanSinkronKeSap, lock conflict ATAU error lain non-lock di
+ * transaksi kedua, dst) TIDAK BOLEH membiarkan baris tersangkut di
+ * SYNCING: retrySync menolak baris SYNCING yang belum basi, jadi
+ * tanpa jaring ini baris baru bisa diulang setelah BATAS_SYNCING_BASI_MS.
+ * Best-effort, NON-transaksional, DIJAGA WHERE supaya jadi no-op kalau
+ * ternyata baris ini sudah diselesaikan request lain di antara saat
+ * tulisan ini dan percobaan jaring pengaman.
+ *
+ * @param {object} res Express response
+ * @param {object} customer instance Customer dari transaksi pertama (sudah SYNCING)
+ * @param {{channel:object, area:object, customerGroup:object, submitter:object}} refs
+ * @param {number} attempt noo_sync_attempts SETELAH increment transaksi pertama
+ * @param {{id:number}} aktor req.user
+ * @param {string} labelLog context label buat console.error/sendServerError
+ */
+const prosesSinkronDanRespon = async (res, customer, refs, attempt, aktor, labelLog) => {
+
+    try {
+
+        const hasilSinkron = await jalankanSinkronKeSap(customer, refs, attempt, aktor)
+
+        const hasilTx2 = await tulisHasilSinkron(customer.id, refs.channel, hasilSinkron)
+
+        if (hasilTx2.status) {
+            return sendError(res, hasilTx2.status, hasilTx2.message)
+        }
+
+        return res.json(bentukResponseSinkron(hasilTx2.data, hasilSinkron))
+
+    } catch (err) {
+
+        console.error(`[${labelLog} safety-net]`, err)
+
+        try {
+
+            await Customer.update(
+                { sap_sync_status: 'SYNC_FAILED' },
+                { where: { id: customer.id, sap_sync_status: 'SYNCING' } }
+            )
+
+        } catch (writeErr) {
+
+            // Non-transaksional dan best-effort SENGAJA -- kalau tulisan
+            // pemulihan ini sendiri gagal (mis. DB memang lagi
+            // bermasalah), baris TETAP tersangkut SYNCING, tapi error
+            // ASLINYA (err) tetap yang dilaporkan ke klien di bawah,
+            // bukan writeErr -- keduanya tetap dicatat di log server.
+            console.error(`[${labelLog} safety-net write gagal]`, writeErr)
+
+        }
+
+        return sendServerError(res, err, `${labelLog} (safety-net)`)
+
+    }
+
+}
+
+// ======================
+// DECIDE (APPROVE / REJECT)
+// ======================
+
+exports.decide =
+async (req, res) => {
+
+    try {
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh memutuskan New Outlet Order.'
+            )
+        }
+
+        const { id } = req.params
+        const { action, reason } = req.body || {}
+
+        if (action !== 'APPROVE' && action !== 'REJECT') {
+            return sendError(res, 400, 'action harus APPROVE atau REJECT.')
+        }
+
+        // Dihitung SEKALI, dipakai KEDUA jalur (REJECT dan APPROVE) --
+        // lihat Critical 3 review. Dihitung DI LUAR transaksi APPROVE
+        // di bawah: tidak bergantung pada baris customer sama sekali,
+        // jadi tidak perlu ikut menahan waktu row-lock-nya.
+        const subordinateIds = await resolveSubordinateUserIds(req.user)
+
+        if (action === 'REJECT') {
+
+            // Critical 3 review: role PLAN_WRITER_ROLES saja TIDAK CUKUP
+            // -- tanpa ini, supervisor mana pun bisa reject/approve NOO
+            // tim LAIN lewat id. Dibaca polos lebih dulu (REJECT sengaja
+            // tanpa row-lock -- lihat komentar UPDATE atomik di bawah),
+            // baru dicek subtree-nya, SEBELUM UPDATE apa pun dicoba.
+            // noo_submitted_by TIDAK PERNAH berubah setelah baris dibuat
+            // (tidak ada endpoint yang menulisnya lagi), jadi baca-lalu-
+            // cek seperti ini tidak punya celah race pada FIELD itu --
+            // race pada sap_sync_status tetap dijaga UPDATE atomik di
+            // bawah, sama seperti sebelumnya.
+            const existing = await Customer.findByPk(id)
+
+            if (!existing) {
+                return sendError(res, 404, 'New Outlet Order tidak ditemukan.')
+            }
+
+            const gerbangReject = assertWithinSubtree(subordinateIds, existing.noo_submitted_by)
+
+            if (gerbangReject) {
+                return sendError(res, gerbangReject.status, gerbangReject.message)
+            }
+
+            // UPDATE ... WHERE sap_sync_status = 'PENDING_APPROVAL' atomik
+            // di level DB -- tidak butuh row-lock terpisah: dua REJECT (atau
+            // REJECT+APPROVE) yang datang nyaris bersamaan pada baris yang
+            // sama hanya satu yang bisa memenuhi WHERE ini, yang kalah
+            // dapat affectedCount 0 (lihat Review Focus #1).
+            const [affectedCount] = await Customer.update(
+                {
+                    sap_sync_status: 'REJECTED',
+                    noo_rejected_reason: reason,
+                    // Baris ditolak tetap ada sebagai jejak audit, tapi
+                    // tidak boleh muncul sebagai outlet aktif (Nearby,
+                    // picker, dashboard).
+                    status: 'INACTIVE',
+                    noo_decided_by: req.user.id,
+                    noo_decided_at: new Date(),
+                },
+                {
+                    where: {
+                        id,
+                        sap_sync_status: 'PENDING_APPROVAL',
+                    },
+                }
+            )
+
+            if (affectedCount === 0) {
+                return sendError(
+                    res,
+                    409,
+                    'NOO ini sudah diproses atau tidak ditemukan.'
+                )
+            }
+
+            return res.json({ message: 'NOO ditolak.' })
+
+        }
+
+        // action === 'APPROVE'
+        //
+        // TRANSAKSI PERTAMA: row-lock, validasi akses + state + pemetaan
+        // SAP, transisi ke SYNCING, COMMIT (lepas lock) -- SEBELUM
+        // panggilan gateway, persis spec: bukan satu transaksi besar yang
+        // menahan lock selama HTTP call ke SAP berlangsung.
+        let hasilTx1
+
+        try {
+
+            hasilTx1 = await db.transaction(withShortLockWait(async (t) => {
+
+                const customer = await Customer.findByPk(id, {
+                    transaction: t,
+                    lock: t.LOCK.UPDATE,
+                })
+
+                if (!customer) {
+                    return {
+                        status: 409,
+                        message: 'NOO ini sudah diproses atau tidak ditemukan.',
+                    }
+                }
+
+                // Critical 3 review: gerbang akses DULU, SEBELUM membocorkan
+                // status baris (409 "sudah diproses") ke pemanggil yang
+                // bahkan tidak berhak lihat baris ini sama sekali.
+                const gerbang = assertWithinSubtree(subordinateIds, customer.noo_submitted_by)
+
+                if (gerbang) {
+                    return gerbang
+                }
+
+                if (customer.sap_sync_status !== 'PENDING_APPROVAL') {
+                    return {
+                        status: 409,
+                        message: 'NOO ini sudah diproses atau tidak ditemukan.',
+                    }
+                }
+
+                const resolved = await resolveSapRefs(customer, t)
+
+                if (resolved.status) {
+                    return resolved
+                }
+
+                const attempt = (customer.noo_sync_attempts || 0) + 1
+
+                await customer.update(
+                    {
+                        noo_sync_attempts: attempt,
+                        sap_sync_status: 'SYNCING',
+                        noo_sync_started_at: new Date(),
+                        noo_decided_by: req.user.id,
+                        noo_decided_at: new Date(),
+                    },
+                    { transaction: t }
+                )
+
+                return {
+                    data: {
+                        customer,
+                        refs: resolved.refs,
+                        attempt,
+                    },
+                }
+
+            }))
+
+        } catch (err) {
+
+            if (isLockConflictError(err)) {
+                return sendLockConflict(res)
+            }
+
+            return sendServerError(res, err, 'DECIDE NOO (APPROVE lock)')
+
+        }
+
+        if (hasilTx1.status) {
+            return sendError(res, hasilTx1.status, hasilTx1.message)
+        }
+
+        const { customer, refs, attempt } = hasilTx1.data
+
+        // DI LUAR transaksi apa pun: panggilan HTTP sungguhan ke gateway
+        // SAP, bisa berdetik-detik, TIDAK BOLEH menahan koneksi pool lewat
+        // transaksi terbuka. prosesSinkronDanRespon membawa jaring
+        // pengaman safety-net-nya sendiri (Critical 2) dan membalas
+        // response-nya sendiri.
+        return await prosesSinkronDanRespon(res, customer, refs, attempt, req.user, 'DECIDE NOO (APPROVE)')
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'DECIDE NOO')
+
+    }
+
+}
+
+// ======================
+// RETRY SYNC -- untuk baris SYNC_FAILED / DRY_RUN / SYNCING yatim
+// ======================
+
+exports.retrySync =
+async (req, res) => {
+
+    try {
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh sinkron ulang New Outlet Order.'
+            )
+        }
+
+        const { id } = req.params
+
+        // Critical 3 review: dihitung di luar transaksi, sama alasan
+        // dengan exports.decide -- tidak bergantung pada baris customer.
+        const subordinateIds = await resolveSubordinateUserIds(req.user)
+
+        let hasilTx1
+
+        try {
+
+            hasilTx1 = await db.transaction(withShortLockWait(async (t) => {
+
+                const customer = await Customer.findByPk(id, {
+                    transaction: t,
+                    lock: t.LOCK.UPDATE,
+                })
+
+                if (!customer) {
+                    return {
+                        status: 409,
+                        message: 'NOO ini tidak dalam status yang bisa disinkron ulang.',
+                    }
+                }
+
+                // Critical 3 review: gerbang akses DULU, SEBELUM membocorkan
+                // status baris ke pemanggil yang tidak berhak lihat baris
+                // ini sama sekali -- sama pola dengan exports.decide.
+                const gerbang = assertWithinSubtree(subordinateIds, customer.noo_submitted_by)
+
+                if (gerbang) {
+                    return gerbang
+                }
+
+                // Pengecekan status PERSIS pola approve (lihat Review
+                // Focus #1) -- hanya SYNC_FAILED/DRY_RUN, atau SYNCING yang
+                // sudah pasti yatim (syncingSudahBasi). Baris yang sedang
+                // SYNCING karena approve/retry lain masih berjalan ditolak
+                // 409 di sini, SEBELUM pernah menyentuh gateway. Attempt
+                // yatim tidak punya log, jadi bacaRiwayatSync otomatis
+                // memperlakukannya sebagai mungkin sudah sampai SAP.
+                if (
+                    !RETRYABLE_SAP_SYNC_STATUSES.includes(customer.sap_sync_status) &&
+                    !syncingSudahBasi(customer)
+                ) {
+                    return {
+                        status: 409,
+                        message: 'NOO ini tidak dalam status yang bisa disinkron ulang.',
+                    }
+                }
+
+                // Mapping SAP dicek ULANG di sini, TIDAK di-skip -- admin
+                // mungkin belum sempat membenahi channel/SlpCode sejak
+                // kegagalan sebelumnya.
+                const resolved = await resolveSapRefs(customer, t)
+
+                if (resolved.status) {
+                    return resolved
+                }
+
+                const attempt = (customer.noo_sync_attempts || 0) + 1
+
+                await customer.update(
+                    {
+                        noo_sync_attempts: attempt,
+                        sap_sync_status: 'SYNCING',
+                        noo_sync_started_at: new Date(),
+                    },
+                    { transaction: t }
+                )
+
+                return {
+                    data: {
+                        customer,
+                        refs: resolved.refs,
+                        attempt,
+                    },
+                }
+
+            }))
+
+        } catch (err) {
+
+            if (isLockConflictError(err)) {
+                return sendLockConflict(res)
+            }
+
+            return sendServerError(res, err, 'RETRY SYNC NOO (lock)')
+
+        }
+
+        if (hasilTx1.status) {
+            return sendError(res, hasilTx1.status, hasilTx1.message)
+        }
+
+        const { customer, refs, attempt } = hasilTx1.data
+
+        return await prosesSinkronDanRespon(res, customer, refs, attempt, req.user, 'RETRY SYNC NOO')
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'RETRY SYNC NOO')
+
+    }
+
+}
+
+exports.buildIdempotencyKey = buildIdempotencyKey
+exports.buildBusinessPartnerPayload = buildBusinessPartnerPayload
+
+// Export TEST-ONLY (prefix __ menandai bukan bagian API publik controller
+// ini -- routes/noo.routes.js tidak dan tidak boleh memanggil ini
+// langsung). Diekspor supaya Important 2 review (collision-bump loop dan
+// cabang dryRun) bisa diuji unit tanpa DB/HTTP sungguhan, lewat mock
+// globalThis.fetch -- lihat tests/unit/noo.controller.test.js.
+exports.__jalankanSinkronKeSap = jalankanSinkronKeSap
+exports.__syncingSudahBasi = syncingSudahBasi
+exports.__BATAS_SYNCING_BASI_MS = BATAS_SYNCING_BASI_MS

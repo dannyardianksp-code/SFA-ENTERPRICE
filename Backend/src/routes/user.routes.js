@@ -970,7 +970,9 @@ router.put(
 
                 supervisor_id,
 
-                can_access_web
+                can_access_web,
+
+                sap_slpcode
 
             } = req.body
 
@@ -1145,6 +1147,7 @@ router.put(
                     'channel_id',
                     'supervisor_id',
                     'can_access_web',
+                    'sap_slpcode',
                 ]) {
                     if (req.body[field] !== undefined) {
                         perubahan[field] = nullableUpdate(req.body[field])

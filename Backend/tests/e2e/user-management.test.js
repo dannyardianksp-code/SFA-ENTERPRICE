@@ -423,6 +423,32 @@ describe('gerbang role pada penulisan user', () => {
 })
 
 
+describe('PUT /api/users/:id — sap_slpcode', () => {
+
+    test('sap_slpcode round-trip lewat PUT /api/users/:id', async () => {
+        const nilai = 'UJI-SLP-28122026'
+
+        // Sasaran tulis adalah user sementara (idSementara), bukan akun
+        // sungguhan. Body dikirim lengkap seperti form web supaya field
+        // wajib (name, email, role, code) tidak ikut tertimpa undefined.
+        const put = await kirim('PUT', `/api/users/${idSementara}`, ADMIN, {
+            name: SEMENTARA.name,
+            email: SEMENTARA.email,
+            role: 'MD',
+            code: SEMENTARA.code,
+            sap_slpcode: nilai,
+        })
+
+        assert.strictEqual(put.status, 200)
+
+        const get1 = await kirim('GET', `/api/users/${idSementara}`, ADMIN)
+        assert.strictEqual(get1.status, 200)
+        assert.strictEqual(get1.data.sap_slpcode, nilai)
+    })
+
+})
+
+
 describe('penjaga identitas diri sendiri pada PUT /api/users/:id', () => {
 
     // Administrator sekali pakai, sama seperti pola di blok

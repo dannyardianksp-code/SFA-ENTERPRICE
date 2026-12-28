@@ -86,6 +86,10 @@ router.post(
 
 )
 
+// Daftar resmi GET /sap/customer-groups. Dibatasi di sini karena groupCode
+// adalah field wajib yang divalidasi ketat SAP saat NOO di-approve.
+const SAP_GROUP_CODES = [100, 102, 103, 104, 105, 106, 107, 108]
+
 // UPDATE -- ADMINISTRATOR saja.
 router.put(
 
@@ -111,12 +115,36 @@ router.put(
                 return sendError(res, 404, 'Channel tidak ditemukan.')
             }
 
-            const { code, name } = req.body
+            const { code, name, sap_group_code } = req.body
 
             const perubahan = {}
 
             if (code !== undefined) perubahan.code = code
             if (name !== undefined) perubahan.name = name
+
+            if (sap_group_code !== undefined) {
+
+                const kosong =
+                    sap_group_code === null ||
+                    String(sap_group_code).trim() === ''
+
+                // Dicocokkan sebagai teks supaya "102" dari form diterima
+                // tanpa ikut meloloskan bentuk aneh seperti [102] / true.
+                const cocok = ['string', 'number'].includes(typeof sap_group_code)
+                    ? SAP_GROUP_CODES.find(k => String(k) === String(sap_group_code).trim())
+                    : undefined
+
+                if (!kosong && cocok === undefined) {
+                    return sendError(
+                        res,
+                        400,
+                        `sap_group_code harus salah satu dari ${SAP_GROUP_CODES.join(', ')}, atau kosong.`
+                    )
+                }
+
+                perubahan.sap_group_code = kosong ? null : cocok
+
+            }
 
             await channel.update(perubahan)
 
