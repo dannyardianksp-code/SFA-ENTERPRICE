@@ -527,71 +527,91 @@ const catatSyncLog = async ({ customerId, attempt, payload, hasil, errJaringan }
  * spec ("klik dobel atau retry jaringan TIDAK BOLEH bikin BusinessPartner
  * dobel di SAP").
  *
- * Dicocokkan lewat TIGA sinyal, SEMUANYA harus cocok (bukan salah satu
- * saja -- Important 1 review poin (b) putaran kedua: `U_IDU_CC_SALESMAN`
- * + `name` saja TERLALU TIPIS, BusinessPartner outlet LAIN yang kebetulan
- * punya salesman sama dan nama mirip bisa salah diadopsi sebagai "milik
- * sendiri", membuat outlet yang SALAH ditandai SYNCED sementara outlet
- * yang BENAR tidak pernah dibuatkan BP-nya):
- * `U_IDU_CC_SALESMAN` (SlpCode submitter), `name` (nama outlet), DAN
- * (`phone` ATAU `shipTo[0].street`, dicoba phone dulu -- field paling
- * stabil/unik per outlet, address sebagai fallback kalau phone tidak
- * tersedia di salah satu sisi). Kalau SALAH SATU dari ketiganya tidak
- * cocok, ATAU phone MAUPUN address sama-sama tidak bisa dibandingkan
- * (data tidak lengkap di salah satu sisi), dianggap TIDAK cocok -- fail
- * closed, supaya tidak salah mengira BusinessPartner milik outlet LAIN
- * sebagai milik sendiri lalu menandai SYNCED padahal belum.
+ * HASIL TIGA KEADAAN (perbaikan putaran ketiga -- dua keadaan/boolean
+ * TIDAK CUKUP: "tidak cocok" dulu mencampur dua situasi yang beda sama
+ * sekali -- "terbukti BUKAN milik sendiri" vs "TIDAK BISA DIPASTIKAN sama
+ * sekali" -- dan keduanya dulu diperlakukan identik, yaitu "aman
+ * di-bump", padahal yang kedua TIDAK aman di-bump):
+ *  - `'OWN'`   -- `U_IDU_CC_SALESMAN` (SlpCode submitter) DAN `name`
+ *    (nama outlet) SAMA-SAMA ada & cocok di kedua sisi, DAN (`phone` ATAU
+ *    `shipTo[0].street`, phone dicoba dulu) JUGA ada & cocok di kedua
+ *    sisi -- bukti kuat BP ini milik NOO ini sendiri.
+ *  - `'FOREIGN'` -- `U_IDU_CC_SALESMAN` ATAU `name` ada di KEDUA sisi
+ *    TAPI SUNGGUH BEDA -- bukti positif BP ini milik entitas lain, aman
+ *    di-bump. Phone/address TIDAK dipakai untuk menyimpulkan 'FOREIGN'
+ *    (lihat 'UNKNOWN' di bawah) -- field itu boleh berubah/kosong tanpa
+ *    berarti outletnya beda.
+ *  - `'UNKNOWN'` -- SEMUA kasus lain: field identitas (`U_IDU_CC_SALESMAN`
+ *    + `name`) sama sekali tidak ada di respons BP (mis. `{}`), ATAU
+ *    salesman+nama cocok tapi phone/address TIDAK BISA dibandingkan
+ *    (salah satu/kedua sisi kosong -- phone & address SAMA-SAMA field
+ *    opsional di NOO, lihat `validateCreatePayload`) ATAU phone/address
+ *    yang bisa dibandingkan ternyata BEDA. TIDAK BOLEH ditafsirkan ke
+ *    arah mana pun oleh pemanggil -- bukan 'OWN' (jangan ditandai SYNCED
+ *    tanpa bukti), bukan 'FOREIGN' juga (jangan di-bump -- berisiko bikin
+ *    BusinessPartner dobel kalau ternyata ini memang punya sendiri dan
+ *    phone/address-nya cuma belum terisi/berbeda format/berubah).
  *
  * @param {object|null} bp data dari getBusinessPartner (hasil.data)
  * @param {{submitter:object}} refs
  * @param {{name:string, phone?:string, address?:string}} customer
- * @returns {boolean}
+ * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
  */
 const kemungkinanMilikSendiri = (bp, refs, customer) => {
 
     if (!bp) {
-        return false
+        return 'UNKNOWN'
     }
 
     const slpcodeBp = bp.udf?.U_IDU_CC_SALESMAN
     const slpcodeKita = refs.submitter?.sap_slpcode
+    const slpcodeBisaDibandingkan = slpcodeBp != null && slpcodeKita != null
+    const slpcodeCocok = slpcodeBisaDibandingkan && String(slpcodeBp) === String(slpcodeKita)
 
-    const cocokSlpcode =
-        slpcodeBp != null &&
-        slpcodeKita != null &&
-        String(slpcodeBp) === String(slpcodeKita)
+    const namaBp = bp.name
+    const namaKita = customer.name
+    const namaBisaDibandingkan = !!namaBp && !!namaKita
+    const namaCocok =
+        namaBisaDibandingkan &&
+        String(namaBp).trim().toUpperCase() === String(namaKita).trim().toUpperCase()
 
-    const cocokNama =
-        !!bp.name &&
-        !!customer.name &&
-        String(bp.name).trim().toUpperCase() === String(customer.name).trim().toUpperCase()
+    // 'FOREIGN' -- bukti POSITIF beda entitas: salesman ATAU nama bisa
+    // dibandingkan (ada di KEDUA sisi) dan SUNGGUH beda. Cukup salah satu
+    // saja yang terbukti beda, tidak perlu keduanya.
+    if ((slpcodeBisaDibandingkan && !slpcodeCocok) || (namaBisaDibandingkan && !namaCocok)) {
+        return 'FOREIGN'
+    }
 
-    if (!cocokSlpcode || !cocokNama) {
-        return false
+    // Dari sini: tidak ada bukti beda. Untuk 'OWN', salesman DAN nama
+    // harus SAMA-SAMA bisa dibandingkan dan SAMA-SAMA cocok -- kalau
+    // salah satu tidak bisa dibandingkan (field identitas tidak ada di
+    // respons BP sama sekali), tidak cukup buat 'OWN', jatuh ke
+    // 'UNKNOWN'.
+    if (!slpcodeCocok || !namaCocok) {
+        return 'UNKNOWN'
     }
 
     const hanyaDigit = (s) => String(s ?? '').replace(/\D/g, '')
-
     const phoneBp = hanyaDigit(bp.phone)
     const phoneKita = hanyaDigit(customer.phone)
 
     if (phoneBp.length > 0 && phoneKita.length > 0) {
-        return phoneBp === phoneKita
+        return phoneBp === phoneKita ? 'OWN' : 'UNKNOWN'
     }
 
     const teksRapi = (s) => String(s ?? '').trim().toUpperCase()
-
     const alamatBp = teksRapi(bp.shipTo?.[0]?.street)
     const alamatKita = teksRapi(customer.address)
 
     if (alamatBp.length > 0 && alamatKita.length > 0) {
-        return alamatBp === alamatKita
+        return alamatBp === alamatKita ? 'OWN' : 'UNKNOWN'
     }
 
-    // Tidak ada phone MAUPUN address yang bisa dibandingkan di KEDUA sisi
-    // -- fail closed, slpcode+nama saja tidak cukup (lihat komentar di
-    // atas).
-    return false
+    // Phone MAUPUN address sama-sama tidak bisa dibandingkan (opsional,
+    // kosong di salah satu/kedua sisi) -- salesman+nama cocok saja TIDAK
+    // CUKUP buat 'OWN' (lihat komentar di atas), dan BUKAN 'FOREIGN' juga
+    // karena tidak ada bukti beda -- 'UNKNOWN'.
+    return 'UNKNOWN'
 
 }
 
@@ -871,7 +891,22 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             }
 
-            if (!bpCheckError && bpCheck?.ok && kemungkinanMilikSendiri(bpCheck.data, refs, customer)) {
+            // Perbaikan putaran ketiga: kemungkinanMilikSendiri sekarang
+            // mengembalikan TIGA keadaan ('OWN'/'FOREIGN'/'UNKNOWN'), BUKAN
+            // boolean -- "gagal dikonfirmasi OWN" dan "terbukti FOREIGN"
+            // dulu sama-sama jatuh ke "negasi dari OWN" dan diperlakukan
+            // SAMA (aman di-bump), padahal 'UNKNOWN' (mis. phone/address
+            // kosong di kedua sisi -- keduanya field OPSIONAL di NOO, lihat
+            // validateCreatePayload -- atau respons BP tidak punya field
+            // identitas sama sekali) sama sekali TIDAK aman di-bump: kalau
+            // BP itu ternyata memang milik NOO ini sendiri, bump akan bikin
+            // BusinessPartner KEDUA untuk outlet yang sama.
+            const statusKepemilikan =
+                (!bpCheckError && bpCheck?.ok && bpCheck.data)
+                    ? kemungkinanMilikSendiri(bpCheck.data, refs, customer)
+                    : null
+
+            if (statusKepemilikan === 'OWN') {
 
                 return {
                     finalStatus: 'SYNCED',
@@ -884,11 +919,13 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             // "Aman di-bump" HANYA kalau ada BUKTI POSITIF CardCode ini
             // BUKAN milik NOO ini sendiri -- bukan sekadar "gagal
-            // dikonfirmasi milik sendiri" (perbaikan putaran kedua: {ok:
-            // false} dari getBusinessPartner BUKAN sinyal "tidak ada",
-            // itu gateway GAGAL MENJAWAB -- 429/500/502/503/401/403 semua
-            // bisa muncul di sini, dan dulu SEMUANYA salah diperlakukan
-            // sama seperti "tidak ditemukan, aman bump"):
+            // dikonfirmasi OWN" (perbaikan putaran kedua: {ok:false} dari
+            // getBusinessPartner BUKAN sinyal "tidak ada", itu gateway
+            // GAGAL MENJAWAB -- 429/500/502/503/401/403 semua bisa muncul
+            // di sini; perbaikan putaran ketiga: 'UNKNOWN' dari
+            // kemungkinanMilikSendiri JUGA bukan sinyal aman -- dulu
+            // SEMUANYA salah diperlakukan sama seperti "tidak ditemukan,
+            // aman bump"):
             //  - attempt === 1 (tidak mungkin ambigu, lihat komentar di
             //    atas), ATAU
             //  - GET EKSPLISIT bilang TIDAK ADA (`!bpCheck.ok &&
@@ -896,17 +933,16 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
             //    sapGateway.service.js: non-2xx APA PUN, termasuk 404,
             //    masuk cabang `{ok:false}`, jadi 404 harus dicek lewat
             //    `status`, BUKAN lewat `ok`), ATAU
-            //  - GET berhasil, balas data BP sungguhan, tapi field
-            //    identitasnya TERBUKTI TIDAK cocok (kemungkinanMilikSendiri
-            //    false dengan data di tangan) -- confirmed itu BP milik
-            //    entitas lain.
-            // SETIAP hasil lain (gagal jaringan verifikasi, ATAU {ok:
-            // false} dengan status SELAIN 404) TIDAK BOLEH dianggap aman
-            // -- bukan tebak-tebakan, berhenti SYNC_FAILED.
+            //  - GET berhasil, balas data BP sungguhan, DAN
+            //    kemungkinanMilikSendiri mengembalikan 'FOREIGN' (bukti
+            //    POSITIF beda entitas, bukan cuma "tidak match").
+            // SETIAP hasil lain (gagal jaringan verifikasi, {ok:false}
+            // dengan status SELAIN 404, ATAU 'UNKNOWN') TIDAK BOLEH
+            // dianggap aman -- bukan tebak-tebakan, berhenti SYNC_FAILED.
             const terbuktiBukanMilikSendiri =
                 attempt === 1 ||
                 (!bpCheckError && !!bpCheck && !bpCheck.ok && bpCheck.status === 404) ||
-                (!bpCheckError && !!bpCheck && bpCheck.ok && !!bpCheck.data && !kemungkinanMilikSendiri(bpCheck.data, refs, customer))
+                statusKepemilikan === 'FOREIGN'
 
             if (terbuktiBukanMilikSendiri && attempt < MAX_CODE_ATTEMPTS) {
 
@@ -959,18 +995,30 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             if (!terbuktiBukanMilikSendiri) {
 
-                // bpCheck balas {ok:false} dengan status SELAIN 404 (mis.
-                // 429/500/502/503/401/403) -- gateway gagal menjawab
-                // pertanyaan "ini punya siapa", bukan menjawab "tidak
-                // ada". Diam-diam menganggap ini "aman di-bump" adalah
-                // PERSIS pelanggaran Anti-Goal yang mau dicegah fungsi
-                // ini -- berhenti, SYNC_FAILED, biar manusia yang cek.
+                // Dua kemungkinan di sini, keduanya TIDAK aman di-bump
+                // maupun diakui SYNCED:
+                //  - bpCheck balas {ok:false} dengan status SELAIN 404
+                //    (mis. 429/500/502/503/401/403) -- gateway gagal
+                //    menjawab pertanyaan "ini punya siapa", bukan menjawab
+                //    "tidak ada".
+                //  - bpCheck balas data BP sungguhan TAPI
+                //    kemungkinanMilikSendiri mengembalikan 'UNKNOWN' --
+                //    salesman+nama cocok tapi phone/address tidak bisa
+                //    dibandingkan (atau beda), ATAU respons BP tidak punya
+                //    field identitas sama sekali -- tidak terbukti milik
+                //    sendiri, TAPI juga tidak terbukti bukan.
+                // Diam-diam menganggap salah satu dari ini "aman di-bump"
+                // adalah PERSIS pelanggaran Anti-Goal yang mau dicegah
+                // fungsi ini -- berhenti, SYNC_FAILED, biar manusia yang
+                // cek manual lewat retry-sync.
                 return {
                     finalStatus: 'SYNC_FAILED',
                     cardCode,
                     attempt,
                     errorMessage:
-                        `Tidak bisa memastikan status CardCode ${cardCode} di SAP (verifikasi membalas status ${bpCheck?.status ?? 'tidak diketahui'}, bukan "tidak ditemukan") -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`,
+                        statusKepemilikan === 'UNKNOWN'
+                            ? `Tidak bisa memastikan apakah CardCode ${cardCode} di SAP adalah milik NOO ini sendiri atau outlet lain (data identitas tidak cukup untuk dibandingkan) -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`
+                            : `Tidak bisa memastikan status CardCode ${cardCode} di SAP (verifikasi membalas status ${bpCheck?.status ?? 'tidak diketahui'}, bukan "tidak ditemukan") -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`,
                     requestId: hasil.requestId,
                     httpStatus: hasil.status,
                 }
