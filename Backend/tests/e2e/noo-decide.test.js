@@ -1,0 +1,254 @@
+require('dotenv').config({ quiet: true })
+
+const { test, describe, before, after } = require('node:test')
+const assert = require('node:assert')
+const jwt = require('jsonwebtoken')
+
+const BASE = process.env.TEST_BASE_URL || 'http://localhost:1000'
+
+// Topologi dev database (sama fixture dengan tests/e2e/noo-create.test.js):
+// JAKARTA (3, SUPERVISOR) membawahi TINO (37, MD). TINO dipakai sebagai
+// noo_submitted_by, JAKARTA sebagai pemutus (role PLAN_WRITER_ROLES).
+const JAKARTA = 3
+const TINO = 37
+// USER_ID default 1 (DANNY, role MD) -- BUKAN PLAN_WRITER_ROLES, dipakai
+// untuk tes 403.
+const MD_USER = Number(process.env.TEST_USER_ID || 1)
+
+const authHeader = (userId) => ({
+    Authorization: 'Bearer ' + jwt.sign(
+        { id: userId },
+        process.env.JWT_SECRET,
+        { expiresIn: '10m' }
+    ),
+})
+
+const post = async (path, payload, userId) => {
+    const res = await fetch(BASE + path, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...authHeader(userId),
+        },
+        body: JSON.stringify(payload),
+    })
+    const text = await res.text()
+    let body
+    try { body = JSON.parse(text) } catch { body = text }
+    return { status: res.status, body }
+}
+
+/** Koneksi mysql2 untuk penyiapan dan pembersihan langsung. */
+const db = async () => {
+    const mysql = require('mysql2/promise')
+    return mysql.createConnection({
+        host: process.env.DB_HOST,
+        user: process.env.DB_USER,
+        password: process.env.DB_PASS,
+        database: process.env.DB_NAME,
+    })
+}
+
+/**
+ * Membuat satu baris customer berstatus PENDING_APPROVAL langsung lewat
+ * mysql2 -- tidak lewat POST /api/noo, supaya tiap tes bisa mengontrol
+ * persis channel_id/area_id/customer_group_id yang dipakai (termasuk
+ * channel dengan sap_group_code NULL/non-NULL).
+ */
+const buatNooPending = async (c, { channelId = null, areaId = 1, customerGroupId = 1, submittedBy = TINO } = {}) => {
+    const cardCode = 'E2E' + Date.now().toString().slice(-6) + Math.floor(Math.random() * 90 + 10)
+
+    const [hasil] = await c.query(
+        `INSERT INTO customers
+            (name, address, phone, card_code, customer_group_id, area_id, channel_id,
+             sap_sync_status, noo_submitted_by, noo_submitted_at, noo_sync_attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, NOW(), 0)`,
+        [
+            'NOO DECIDE CLAUDE ' + Date.now() + Math.random().toString(36).slice(2, 7),
+            'JL TES DECIDE',
+            '0812000000',
+            cardCode,
+            customerGroupId,
+            areaId,
+            channelId,
+            submittedBy,
+        ]
+    )
+
+    return hasil.insertId
+}
+
+before(async () => {
+    try {
+        const res = await fetch(BASE + '/')
+        assert.strictEqual(res.status, 200)
+    } catch {
+        throw new Error(
+            `Server tidak bisa dihubungi di ${BASE}.\n` +
+            `Jalankan "npm run dev" lebih dulu.`
+        )
+    }
+})
+
+describe('POST /api/noo/:id/decide', () => {
+
+    const dibuat = []
+    let channelTanpaSapGroupCode
+    let channelDenganSapGroupCode
+
+    before(async () => {
+        const c = await db()
+
+        // Channel tanpa pemetaan SAP: semua channel di dev database
+        // SUDAH berupa ini (sap_group_code NULL) -- dipakai apa adanya,
+        // bukan fixture baru, jadi dipilih salah satu yang ada.
+        const [channels] = await c.query(
+            `SELECT id FROM channels WHERE sap_group_code IS NULL LIMIT 1`
+        )
+        assert.ok(channels.length > 0, 'tidak ada channel sap_group_code NULL -- tes tidak bisa jalan')
+        channelTanpaSapGroupCode = channels[0].id
+
+        // Channel DENGAN pemetaan SAP -- tidak ada satu pun channel asli
+        // yang punya ini di dev database saat ini, jadi dibuat fixture
+        // sementara (dihapus lagi di after()), supaya tes submitter-NULL
+        // benar-benar lolos pengecekan channel lebih dulu.
+        const [hasilChannel] = await c.query(
+            `INSERT INTO channels (code, name, sap_group_code) VALUES (?, ?, ?)`,
+            ['E2E', 'E2E DECIDE TEST CHANNEL', 999]
+        )
+        channelDenganSapGroupCode = hasilChannel.insertId
+
+        await c.end()
+    })
+
+    after(async () => {
+        const c = await db()
+
+        if (dibuat.length > 0) {
+            await c.query('DELETE FROM noo_sync_logs WHERE customer_id IN (?)', [dibuat])
+            await c.query('DELETE FROM customers WHERE id IN (?)', [dibuat])
+        }
+
+        if (channelDenganSapGroupCode) {
+            await c.query('DELETE FROM channels WHERE id = ?', [channelDenganSapGroupCode])
+        }
+
+        await c.end()
+
+        console.log(`  (bersih-bersih: ${dibuat.length} NOO decide-test dihapus)`)
+    })
+
+    test('REJECT -> sap_sync_status REJECTED, tidak ada panggilan gateway', async () => {
+        const c = await db()
+        const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+        dibuat.push(id)
+
+        const res = await post(`/api/noo/${id}/decide`, { action: 'REJECT', reason: 'alasan tes' }, JAKARTA)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_rejected_reason, noo_decided_by FROM customers WHERE id = ?',
+            [id]
+        )
+        assert.strictEqual(row.sap_sync_status, 'REJECTED')
+        assert.strictEqual(row.noo_rejected_reason, 'alasan tes')
+        assert.strictEqual(row.noo_decided_by, JAKARTA)
+
+        // Tidak ada panggilan gateway: jalur REJECT tidak pernah memanggil
+        // jalankanSinkronKeSap, jadi tidak ada baris NooSyncLog yang
+        // tertulis untuk customer ini -- dibuktikan langsung ke tabel,
+        // bukan cuma dengan membaca kode.
+        const [logs] = await c.query(
+            'SELECT COUNT(*) AS n FROM noo_sync_logs WHERE customer_id = ?',
+            [id]
+        )
+        assert.strictEqual(Number(logs[0].n), 0, 'REJECT seharusnya tidak menulis NooSyncLog apa pun')
+
+        await c.end()
+    })
+
+    test('APPROVE dengan channel.sap_group_code NULL -> 400, status TETAP PENDING_APPROVAL', async () => {
+        const c = await db()
+        const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+        dibuat.push(id)
+
+        const res = await post(`/api/noo/${id}/decide`, { action: 'APPROVE' }, JAKARTA)
+
+        assert.strictEqual(res.status, 400, JSON.stringify(res.body))
+        assert.match(res.body.message, /channel/i)
+
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_sync_attempts FROM customers WHERE id = ?',
+            [id]
+        )
+        assert.strictEqual(row.sap_sync_status, 'PENDING_APPROVAL', 'gagal mapping channel harus tidak mengubah status sama sekali')
+        assert.strictEqual(row.noo_sync_attempts, 0, 'gagal mapping channel harus tidak menambah attempt sama sekali')
+
+        await c.end()
+    })
+
+    test('APPROVE dengan submitter.sap_slpcode NULL -> 400, status TETAP PENDING_APPROVAL', async () => {
+        const c = await db()
+
+        // Dipastikan dulu TINO sungguh tidak punya sap_slpcode di dev
+        // database ini -- kalau sudah di-set oleh sesi lain, tes ini
+        // tidak membuktikan apa pun.
+        const [[submitter]] = await c.query('SELECT sap_slpcode FROM users WHERE id = ?', [TINO])
+        assert.strictEqual(submitter.sap_slpcode, null, 'fixture-nya sendiri harus sap_slpcode NULL -- kalau tidak, tes ini tidak membuktikan apa pun')
+
+        const id = await buatNooPending(c, { channelId: channelDenganSapGroupCode })
+        dibuat.push(id)
+
+        const res = await post(`/api/noo/${id}/decide`, { action: 'APPROVE' }, JAKARTA)
+
+        assert.strictEqual(res.status, 400, JSON.stringify(res.body))
+        assert.match(res.body.message, /slpcode|sales/i)
+
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_sync_attempts FROM customers WHERE id = ?',
+            [id]
+        )
+        assert.strictEqual(row.sap_sync_status, 'PENDING_APPROVAL', 'gagal mapping submitter harus tidak mengubah status sama sekali')
+        assert.strictEqual(row.noo_sync_attempts, 0, 'gagal mapping submitter harus tidak menambah attempt sama sekali')
+
+        await c.end()
+    })
+
+    test('role bukan PLAN_WRITER_ROLES -> 403', async () => {
+        const c = await db()
+        const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+        dibuat.push(id)
+
+        const res = await post(`/api/noo/${id}/decide`, { action: 'REJECT', reason: 'x' }, MD_USER)
+
+        assert.strictEqual(res.status, 403, JSON.stringify(res.body))
+
+        const [[row]] = await c.query('SELECT sap_sync_status FROM customers WHERE id = ?', [id])
+        assert.strictEqual(row.sap_sync_status, 'PENDING_APPROVAL', '403 harus tidak mengubah apa pun')
+
+        await c.end()
+    })
+
+    test('decide 2x pada NOO yang sama (sudah REJECTED) -> 409', async () => {
+        const c = await db()
+        const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+        dibuat.push(id)
+
+        const res1 = await post(`/api/noo/${id}/decide`, { action: 'REJECT', reason: 'pertama' }, JAKARTA)
+        assert.strictEqual(res1.status, 200, JSON.stringify(res1.body))
+
+        const res2 = await post(`/api/noo/${id}/decide`, { action: 'REJECT', reason: 'kedua' }, JAKARTA)
+        assert.strictEqual(res2.status, 409, JSON.stringify(res2.body))
+
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_rejected_reason FROM customers WHERE id = ?',
+            [id]
+        )
+        assert.strictEqual(row.sap_sync_status, 'REJECTED')
+        assert.strictEqual(row.noo_rejected_reason, 'pertama', 'decide kedua tidak boleh menimpa keputusan pertama')
+
+        await c.end()
+    })
+
+})
