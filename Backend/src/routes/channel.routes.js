@@ -111,12 +111,13 @@ router.put(
                 return sendError(res, 404, 'Channel tidak ditemukan.')
             }
 
-            const { code, name } = req.body
+            const { code, name, sap_group_code } = req.body
 
             const perubahan = {}
 
             if (code !== undefined) perubahan.code = code
             if (name !== undefined) perubahan.name = name
+            if (sap_group_code !== undefined) perubahan.sap_group_code = sap_group_code
 
             await channel.update(perubahan)
 
