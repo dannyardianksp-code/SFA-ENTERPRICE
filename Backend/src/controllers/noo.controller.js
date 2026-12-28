@@ -1,3 +1,5 @@
+const { Op } = require('sequelize')
+
 const {
     sendError,
     sendServerError,
@@ -5,7 +7,10 @@ const {
 
 const {
     FIELD_ROLES,
+    PLAN_WRITER_ROLES,
     assertAreaChannelAccess,
+    resolveSubordinateUserIds,
+    ownerWhere,
 } = require('../utils/access.util')
 
 const {
@@ -46,6 +51,19 @@ const Class =
 // tiap controller punya konstanta percobaannya sendiri (lihat brief
 // Task 4, Global Constraints).
 const MAX_CODE_ATTEMPTS = 3
+
+// Nilai sah sap_sync_status untuk BARIS NOO, sengaja TANPA 'NOT_SYNCED' --
+// baris ber-status itu adalah customer biasa yang tidak pernah diajukan
+// lewat NOO (lihat Global Constraints Task 5), jadi tidak boleh bisa
+// diminta lewat ?status= juga.
+const NOO_SAP_SYNC_STATUSES = [
+    'PENDING_APPROVAL',
+    'REJECTED',
+    'SYNCING',
+    'SYNC_FAILED',
+    'DRY_RUN',
+    'SYNCED',
+]
 
 exports.create =
 async (req, res) => {
@@ -237,6 +255,112 @@ async (req, res) => {
     } catch (err) {
 
         return sendServerError(res, err, 'CREATE NOO')
+
+    }
+
+}
+
+// ======================
+// GET ALL NOO
+// ======================
+
+exports.getAll =
+async (req, res) => {
+
+    try {
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh melihat antrean New Outlet Order.'
+            )
+        }
+
+        const ids = await resolveSubordinateUserIds(req.user)
+
+        const where = {
+            ...ownerWhere(ids, 'noo_submitted_by'),
+
+            // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5)
+            // -- customer biasa yang tidak pernah diajukan lewat NOO tidak
+            // boleh ikut nongol di antrean ini.
+            sap_sync_status: { [Op.ne]: 'NOT_SYNCED' },
+        }
+
+        if (req.query.status !== undefined) {
+
+            if (!NOO_SAP_SYNC_STATUSES.includes(req.query.status)) {
+                return sendError(
+                    res,
+                    400,
+                    'status tidak valid.'
+                )
+            }
+
+            where.sap_sync_status = req.query.status
+
+        }
+
+        const data = await Customer.findAll({
+            where,
+            order: [['noo_submitted_at', 'DESC']],
+        })
+
+        res.json(data)
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'GET ALL NOO')
+
+    }
+
+}
+
+// ======================
+// GET NOO BY ID
+// ======================
+
+exports.getById =
+async (req, res) => {
+
+    try {
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+            return sendError(
+                res,
+                403,
+                'Hanya supervisor ke atas yang boleh melihat New Outlet Order.'
+            )
+        }
+
+        const customer = await Customer.findByPk(req.params.id)
+
+        // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5) --
+        // diperlakukan sebagai tidak ditemukan, bukan baris NOO biasa.
+        if (!customer || customer.sap_sync_status === 'NOT_SYNCED') {
+            return sendError(
+                res,
+                404,
+                'New Outlet Order tidak ditemukan.'
+            )
+        }
+
+        const ids = await resolveSubordinateUserIds(req.user)
+
+        if (!(ids === null || ids.includes(customer.noo_submitted_by))) {
+            return sendError(
+                res,
+                403,
+                'New Outlet Order ini di luar jangkauan Anda.'
+            )
+        }
+
+        res.json(customer)
+
+    } catch (err) {
+
+        return sendServerError(res, err, 'GET NOO BY ID')
 
     }
 

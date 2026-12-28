@@ -23,14 +23,25 @@ const authHeader = (userId = USER_ID) => ({
     ),
 })
 
-const get = async (path, withAuth = true) => {
+const get = async (path, withAuth = true, userId = USER_ID) => {
     const res = await fetch(BASE + path, {
-        headers: withAuth ? authHeader() : {},
+        headers: withAuth ? authHeader(userId) : {},
     })
     const text = await res.text()
     let body
     try { body = JSON.parse(text) } catch { body = text }
     return { status: res.status, body }
+}
+
+/** Koneksi mysql2 untuk penyiapan dan pembersihan langsung. */
+const db = async () => {
+    const mysql = require('mysql2/promise')
+    return mysql.createConnection({
+        host: process.env.DB_HOST,
+        user: process.env.DB_USER,
+        password: process.env.DB_PASS,
+        database: process.env.DB_NAME,
+    })
 }
 
 const post = async (path, payload, { userId = USER_ID, withAuth = true } = {}) => {
@@ -184,6 +195,136 @@ describe('POST /api/noo', () => {
             suffix(res2.body.card_code),
             'urutan 3 digit seharusnya beda'
         )
+    })
+
+})
+
+// Id user tetap (dev database tidak dihapus/dibuat ulang antar sesi, sama
+// konvensi dengan tests/e2e/hierarchy-access.test.js). Topologi NYATA
+// diverifikasi langsung ke database sebelum berkas ini ditulis -- JAKARTA
+// (3) membawahi TINO (37) dan SUBUR (38); TRIA (32) ada di bawah BANDUNG
+// (31), supervisor yang BERBEDA, jadi di luar subtree JAKARTA. Dipakai
+// HANYA sebagai pemilik baris NOO fixture (noo_submitted_by) dan pemanggil
+// GET -- tidak ada satu pun field milik baris users yang ditulis di sini.
+const JAKARTA = 3
+const TINO = 37
+const TRIA = 32
+const ADMIN = 2
+
+describe('GET /api/noo', () => {
+
+    const dibuat = []
+
+    let idMilikTino = null
+    let idMilikTria = null
+
+    before(async () => {
+        const c = await db()
+
+        const [hasilTino] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW())`,
+            ['NOO CLAUDE GETALL TINO ' + Date.now(), TINO]
+        )
+        idMilikTino = hasilTino.insertId
+        dibuat.push(idMilikTino)
+
+        const [hasilTria] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW())`,
+            ['NOO CLAUDE GETALL TRIA ' + Date.now(), TRIA]
+        )
+        idMilikTria = hasilTria.insertId
+        dibuat.push(idMilikTria)
+
+        await c.end()
+    })
+
+    after(async () => {
+        if (dibuat.length === 0) return
+
+        const c = await db()
+        await c.query('DELETE FROM customers WHERE id IN (?)', [dibuat])
+        await c.end()
+
+        console.log(`  (bersih-bersih: ${dibuat.length} NOO fixture GET /api/noo dihapus)`)
+    })
+
+    test('Supervisor cuma lihat NOO anak buahnya', async () => {
+        const res = await get('/api/noo', true, JAKARTA)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+
+        const ids = res.body.map(c => c.id)
+
+        assert.ok(
+            ids.includes(idMilikTino),
+            'NOO milik TINO (anak buah JAKARTA) seharusnya terlihat'
+        )
+        assert.ok(
+            !ids.includes(idMilikTria),
+            'NOO milik TRIA (anak buah BANDUNG, bukan JAKARTA) seharusnya TIDAK terlihat'
+        )
+    })
+
+    test('Administrator lihat semua', async () => {
+        const res = await get('/api/noo', true, ADMIN)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+
+        const ids = res.body.map(c => c.id)
+
+        assert.ok(ids.includes(idMilikTino), 'administrator seharusnya melihat NOO milik TINO')
+        assert.ok(ids.includes(idMilikTria), 'administrator seharusnya melihat NOO milik TRIA')
+    })
+
+})
+
+describe('GET /api/noo/:id', () => {
+
+    const dibuat = []
+
+    test('404 kalau bukan baris NOO (sap_sync_status NOT_SYNCED)', async () => {
+        const c = await db()
+
+        // Tidak mengisi noo_submitted_by / sap_sync_status sama sekali --
+        // default kolomnya 'NOT_SYNCED', persis customer biasa yang tidak
+        // pernah diajukan lewat NOO.
+        const [hasil] = await c.query(
+            `INSERT INTO customers (name) VALUES (?)`,
+            ['CUSTOMER BIASA BUKAN NOO ' + Date.now()]
+        )
+        await c.end()
+
+        const idBukanNoo = hasil.insertId
+        dibuat.push(idBukanNoo)
+
+        const cekStatus = await db()
+        const [[baris]] = await cekStatus.query(
+            'SELECT sap_sync_status FROM customers WHERE id = ?',
+            [idBukanNoo]
+        )
+        await cekStatus.end()
+
+        assert.strictEqual(
+            baris.sap_sync_status,
+            'NOT_SYNCED',
+            'fixture-nya sendiri harus NOT_SYNCED -- kalau tidak, tes ini tidak membuktikan apa pun'
+        )
+
+        const res = await get(`/api/noo/${idBukanNoo}`, true, ADMIN)
+
+        assert.strictEqual(res.status, 404, JSON.stringify(res.body))
+    })
+
+    after(async () => {
+        if (dibuat.length === 0) return
+
+        const c = await db()
+        await c.query('DELETE FROM customers WHERE id IN (?)', [dibuat])
+        await c.end()
+
+        console.log(`  (bersih-bersih: ${dibuat.length} customer non-NOO tes dihapus)`)
     })
 
 })
