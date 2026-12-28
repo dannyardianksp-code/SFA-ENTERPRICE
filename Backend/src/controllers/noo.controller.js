@@ -563,10 +563,12 @@ const kemungkinanMilikSendiri = (bp, refs, customer) => {
         return 'UNKNOWN'
     }
 
-    const slpcodeBp = bp.udf?.U_IDU_CC_SALESMAN
-    const slpcodeKita = refs.submitter?.sap_slpcode
-    const slpcodeBisaDibandingkan = slpcodeBp != null && slpcodeKita != null
-    const slpcodeCocok = slpcodeBisaDibandingkan && String(slpcodeBp) === String(slpcodeKita)
+    // String kosong/spasi doang = TIDAK ADA data, sama seperti null -- UDF
+    // yang belum terisi di SAP bukan bukti salesman-nya beda.
+    const slpcodeBp = String(bp.udf?.U_IDU_CC_SALESMAN ?? '').trim()
+    const slpcodeKita = String(refs.submitter?.sap_slpcode ?? '').trim()
+    const slpcodeBisaDibandingkan = slpcodeBp.length > 0 && slpcodeKita.length > 0
+    const slpcodeCocok = slpcodeBisaDibandingkan && slpcodeBp === slpcodeKita
 
     const namaBp = bp.name
     const namaKita = customer.name
