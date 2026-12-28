@@ -403,6 +403,37 @@ describe('GET /api/noo/:id', () => {
         assert.strictEqual(res.body.id, idMilikSaya)
     })
 
+    test('GET /api/noo/:id menyertakan nama Area/Channel/CustomerGroup/pengaju, bukan cuma id', async () => {
+        const opts = (await get('/api/customers/form-options')).body
+
+        const c = await db()
+        const [hasil] = await c.query(
+            `INSERT INTO customers
+                (name, sap_sync_status, noo_submitted_by, noo_submitted_at, area_id, channel_id, customer_group_id)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW(), ?, ?, ?)`,
+            [
+                'NOO CLAUDE GETBYID ENRICHED ' + Date.now(),
+                USER_ID,
+                opts.areas[0].id,
+                opts.channels[0].id,
+                opts.customerGroups[0].id,
+            ]
+        )
+        await c.end()
+
+        const idEnriched = hasil.insertId
+        dibuat.push(idEnriched)
+
+        const res = await get(`/api/noo/${idEnriched}`, true, ADMIN)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+        assert.strictEqual(res.body.Area?.id, opts.areas[0].id, 'Area tidak ter-include')
+        assert.strictEqual(res.body.Channel?.id, opts.channels[0].id, 'Channel tidak ter-include')
+        assert.strictEqual(res.body.CustomerGroup?.id, opts.customerGroups[0].id, 'CustomerGroup tidak ter-include')
+        assert.strictEqual(res.body.NooSubmittedBy?.id, USER_ID, 'NooSubmittedBy tidak ter-include')
+        assert.ok(res.body.NooSubmittedBy?.name, 'NooSubmittedBy.name kosong')
+    })
+
     test('FIELD_ROLES (bukan pengaju) lihat NOO milik user lain -> 403', async () => {
         const c = await db()
         const [hasil] = await c.query(

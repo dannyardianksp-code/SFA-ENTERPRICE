@@ -87,6 +87,17 @@ const {
     SapGatewayError,
 } = require('../services/sapGateway.service')
 
+// Sama pola dengan CUSTOMER_RELATIONS di customer.controller.js --
+// attributes dibatasi sengaja supaya hash password User tidak pernah
+// ikut terkirim (lihat tests/README.md, bug yang pernah nyata terjadi).
+const NOO_RELATIONS = [
+    { model: Area, attributes: ['id', 'code', 'name'] },
+    { model: Channel, attributes: ['id', 'code', 'name'] },
+    { model: CustomerGroup, attributes: ['id', 'code', 'name'] },
+    { model: User, as: 'NooSubmittedBy', attributes: ['id', 'name'] },
+    { model: User, as: 'NooDecidedBy', attributes: ['id', 'name'] },
+]
+
 // ======================
 // CREATE NOO (New Outlet Order)
 // ======================
@@ -395,6 +406,7 @@ async (req, res) => {
 
         const data = await Customer.findAll({
             where,
+            include: NOO_RELATIONS,
             order: [['noo_submitted_at', 'DESC']],
         })
 
@@ -429,7 +441,7 @@ async (req, res) => {
             )
         }
 
-        const customer = await Customer.findByPk(req.params.id)
+        const customer = await Customer.findByPk(req.params.id, { include: NOO_RELATIONS })
 
         // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5) --
         // diperlakukan sebagai tidak ditemukan, bukan baris NOO biasa.

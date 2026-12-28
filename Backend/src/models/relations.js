@@ -173,6 +173,24 @@ Customer.belongsTo(User, {
 
 })
 
+// Siapa yang mengajukan / memutuskan NOO ini -- dipakai supaya
+// GET /noo dan GET /noo/:id bisa menampilkan nama, bukan cuma id.
+Customer.belongsTo(User, {
+
+    foreignKey: 'noo_submitted_by',
+
+    as: 'NooSubmittedBy'
+
+})
+
+Customer.belongsTo(User, {
+
+    foreignKey: 'noo_decided_by',
+
+    as: 'NooDecidedBy'
+
+})
+
 User.hasMany(User, {
 
     foreignKey: 'supervisor_id',
