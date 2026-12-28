@@ -51,6 +51,28 @@ describe('sapGateway.service', () => {
     assert.strictEqual(hasil.requestId, 'r1')
   })
 
+  test('createBusinessPartner: 2xx dengan body bukan JSON -> SapGatewayError, bukan SyntaxError', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    const { createBusinessPartner, SapGatewayError } = require('../../src/services/sapGateway.service')
+    t.mock.method(globalThis, 'fetch', async () => new Response('<html>bad gateway</html>', { status: 200 }))
+    await assert.rejects(
+      () => createBusinessPartner({ cardCode: 'x', name: 'x', groupCode: 102 }, { idempotencyKey: 'k' }),
+      (err) => err instanceof SapGatewayError
+    )
+  })
+
+  test('createBusinessPartner: non-2xx dengan body bukan JSON -> SapGatewayError, bukan SyntaxError', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    const { createBusinessPartner, SapGatewayError } = require('../../src/services/sapGateway.service')
+    t.mock.method(globalThis, 'fetch', async () => new Response('<html>bad gateway</html>', { status: 503 }))
+    await assert.rejects(
+      () => createBusinessPartner({ cardCode: 'x', name: 'x', groupCode: 102 }, { idempotencyKey: 'k' }),
+      (err) => err instanceof SapGatewayError
+    )
+  })
+
   test('createBusinessPartner: network error/timeout -> throw SapGatewayError', async (t) => {
     process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
     process.env.SAP_GATEWAY_API_KEY = 'sgw_test'

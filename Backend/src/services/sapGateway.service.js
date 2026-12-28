@@ -32,7 +32,12 @@ async function createBusinessPartner(payload, { idempotencyKey, clientUser, clie
   }
 
   const requestId = res.headers.get('X-Request-Id') || null
-  const body = await res.json()
+  let body
+  try {
+    body = await res.json()
+  } catch (err) {
+    throw new SapGatewayError(`sapGateway gagal: respons bukan JSON (status ${res.status})`)
+  }
 
   if (!res.ok) {
     return {
