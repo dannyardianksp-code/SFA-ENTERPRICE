@@ -27,6 +27,11 @@ sfa-web/.next/
 .vscode/
 
 # ===========================
+# Git worktrees (workspace sementara buat kerja terisolasi)
+# ===========================
+.worktrees/
+
+# ===========================
 # Windows
 # ===========================
 Thumbs.db
