@@ -7,6 +7,8 @@ import {
     Users,
     Package,
     BarChart3,
+    Store,
+    CheckCircle2,
 } from 'lucide-react'
 
 type IconComponent = ComponentType<{ size?: number }>
@@ -47,6 +49,8 @@ export const MOBILE_MENU_GROUPS: MobileMenuGroup[] = [
             { key: 'customer', label: 'Customer', icon: Users },
             { key: 'product', label: 'Product', icon: Package },
             { key: 'report', label: 'Report', icon: BarChart3 },
+            { key: 'nooSubmit', label: 'Ajukan Outlet', icon: Store },
+            { key: 'nooApproval', label: 'Approval Outlet', icon: CheckCircle2 },
         ],
     },
 ]
