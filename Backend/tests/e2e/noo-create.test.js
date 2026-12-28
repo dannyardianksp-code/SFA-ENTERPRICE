@@ -252,6 +252,7 @@ describe('GET /api/noo', () => {
 
     let idMilikTino = null
     let idMilikTria = null
+    let idMilikSaya = null
 
     before(async () => {
         const c = await db()
@@ -271,6 +272,17 @@ describe('GET /api/noo', () => {
         )
         idMilikTria = hasilTria.insertId
         dibuat.push(idMilikTria)
+
+        // USER_ID (1) adalah FIELD_ROLES (MD) -- lihat komentar di atas
+        // file. Dipakai untuk membuktikan FIELD_ROLES cuma boleh melihat
+        // NOO miliknya sendiri, bukan subtree siapa pun.
+        const [hasilSaya] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW())`,
+            ['NOO CLAUDE GETALL MILIK SENDIRI ' + Date.now(), USER_ID]
+        )
+        idMilikSaya = hasilSaya.insertId
+        dibuat.push(idMilikSaya)
 
         await c.end()
     })
@@ -313,6 +325,27 @@ describe('GET /api/noo', () => {
         assert.ok(ids.includes(idMilikTria), 'administrator seharusnya melihat NOO milik TRIA')
     })
 
+    test('FIELD_ROLES (pengaju) cuma lihat NOO miliknya sendiri, bukan subtree', async () => {
+        const res = await get('/api/noo', true, USER_ID)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+
+        const ids = res.body.map(c => c.id)
+
+        assert.ok(
+            ids.includes(idMilikSaya),
+            'FIELD_ROLES seharusnya melihat NOO miliknya sendiri'
+        )
+        assert.ok(
+            !ids.includes(idMilikTino),
+            'FIELD_ROLES TIDAK BOLEH melihat NOO milik user lain (TINO), walau sama-sama di database'
+        )
+        assert.ok(
+            !ids.includes(idMilikTria),
+            'FIELD_ROLES TIDAK BOLEH melihat NOO milik user lain (TRIA)'
+        )
+    })
+
 })
 
 describe('GET /api/noo/:id', () => {
@@ -350,6 +383,44 @@ describe('GET /api/noo/:id', () => {
         const res = await get(`/api/noo/${idBukanNoo}`, true, ADMIN)
 
         assert.strictEqual(res.status, 404, JSON.stringify(res.body))
+    })
+
+    test('FIELD_ROLES (pengaju) lihat NOO miliknya sendiri -> 200', async () => {
+        const c = await db()
+        const [hasil] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW())`,
+            ['NOO CLAUDE GETBYID MILIK SENDIRI ' + Date.now(), USER_ID]
+        )
+        await c.end()
+
+        const idMilikSaya = hasil.insertId
+        dibuat.push(idMilikSaya)
+
+        const res = await get(`/api/noo/${idMilikSaya}`, true, USER_ID)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+        assert.strictEqual(res.body.id, idMilikSaya)
+    })
+
+    test('FIELD_ROLES (bukan pengaju) lihat NOO milik user lain -> 403', async () => {
+        const c = await db()
+        const [hasil] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW())`,
+            ['NOO CLAUDE GETBYID MILIK TINO ' + Date.now(), TINO]
+        )
+        await c.end()
+
+        const idMilikTino = hasil.insertId
+        dibuat.push(idMilikTino)
+
+        // USER_ID (1) FIELD_ROLES, BUKAN pengaju baris ini (TINO/37) --
+        // hak lihat-punya-sendiri TIDAK BOLEH menjelma jadi hak lihat
+        // NOO siapa pun.
+        const res = await get(`/api/noo/${idMilikTino}`, true, USER_ID)
+
+        assert.strictEqual(res.status, 403, JSON.stringify(res.body))
     })
 
     after(async () => {

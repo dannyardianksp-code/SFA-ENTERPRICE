@@ -349,7 +349,15 @@ async (req, res) => {
 
     try {
 
-        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+        // FIELD_ROLES (pengaju NOO lewat POST /noo) dan PLAN_WRITER_ROLES
+        // (supervisor ke atas) TIDAK BERIRISAN -- tanpa cabang ini, pengaju
+        // tidak akan pernah bisa memantau status pengajuannya sendiri lewat
+        // endpoint mana pun (ditemukan saat mendesain layar status NOO di
+        // mobile). FIELD_ROLES cuma boleh lihat MILIKNYA SENDIRI, bukan
+        // subtree -- subtree tidak relevan buat role ini sama sekali.
+        const adalahPengaju = FIELD_ROLES.includes(req.user.role)
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role) && !adalahPengaju) {
             return sendError(
                 res,
                 403,
@@ -357,15 +365,18 @@ async (req, res) => {
             )
         }
 
-        const ids = await resolveSubordinateUserIds(req.user)
-
         const where = {
-            ...ownerWhere(ids, 'noo_submitted_by'),
-
             // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5)
             // -- customer biasa yang tidak pernah diajukan lewat NOO tidak
             // boleh ikut nongol di antrean ini.
             sap_sync_status: { [Op.ne]: 'NOT_SYNCED' },
+        }
+
+        if (adalahPengaju) {
+            where.noo_submitted_by = req.user.id
+        } else {
+            const ids = await resolveSubordinateUserIds(req.user)
+            Object.assign(where, ownerWhere(ids, 'noo_submitted_by'))
         }
 
         if (req.query.status !== undefined) {
@@ -406,7 +417,11 @@ async (req, res) => {
 
     try {
 
-        if (!PLAN_WRITER_ROLES.includes(req.user.role)) {
+        // Lihat komentar yang sama di exports.getAll -- FIELD_ROLES boleh
+        // lihat baris ini HANYA kalau dia sendiri pengajunya.
+        const adalahPengaju = FIELD_ROLES.includes(req.user.role)
+
+        if (!PLAN_WRITER_ROLES.includes(req.user.role) && !adalahPengaju) {
             return sendError(
                 res,
                 403,
@@ -426,12 +441,22 @@ async (req, res) => {
             )
         }
 
-        const ids = await resolveSubordinateUserIds(req.user)
+        if (adalahPengaju) {
 
-        const gerbang = assertWithinSubtree(ids, customer.noo_submitted_by)
+            if (customer.noo_submitted_by !== req.user.id) {
+                return sendError(res, 403, 'Data ini di luar jangkauan Anda.')
+            }
 
-        if (gerbang) {
-            return sendError(res, gerbang.status, gerbang.message)
+        } else {
+
+            const ids = await resolveSubordinateUserIds(req.user)
+
+            const gerbang = assertWithinSubtree(ids, customer.noo_submitted_by)
+
+            if (gerbang) {
+                return sendError(res, gerbang.status, gerbang.message)
+            }
+
         }
 
         res.json(customer)
