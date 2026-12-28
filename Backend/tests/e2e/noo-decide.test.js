@@ -172,10 +172,11 @@ describe('POST /api/noo/:id/decide', () => {
             assert.strictEqual(res.status, 200, JSON.stringify(res.body))
 
             const [[row]] = await c.query(
-                'SELECT sap_sync_status, noo_rejected_reason, noo_decided_by FROM customers WHERE id = ?',
+                'SELECT status, sap_sync_status, noo_rejected_reason, noo_decided_by FROM customers WHERE id = ?',
                 [id]
             )
             assert.strictEqual(row.sap_sync_status, 'REJECTED')
+            assert.strictEqual(row.status, 'INACTIVE', 'outlet yang ditolak tidak boleh tetap jadi customer aktif')
             assert.strictEqual(row.noo_rejected_reason, 'alasan tes')
             assert.strictEqual(row.noo_decided_by, JAKARTA)
 
@@ -286,6 +287,135 @@ describe('POST /api/noo/:id/decide', () => {
 
             const [[row]] = await c.query('SELECT sap_sync_status FROM customers WHERE id = ?', [id])
             assert.strictEqual(row.sap_sync_status, 'PENDING_APPROVAL', '403 lintas subtree harus tidak mengubah apa pun')
+        })
+    })
+
+    /**
+     * Memaksa status baris fixture. `umurMenit` mengisi noo_sync_started_at
+     * lewat jam aplikasi (bukan NOW()) supaya sama dengan yang dibandingkan
+     * controller; Date dikirim dengan zona +07:00, sama dengan Sequelize.
+     */
+    const setStatus = async (c, id, status, umurMenit = null) => {
+        const mulai = umurMenit === null
+            ? null
+            : new Date(Date.now() - umurMenit * 60000 + 7 * 3600000)
+                .toISOString().slice(0, 19).replace('T', ' ')
+
+        await c.query(
+            'UPDATE customers SET sap_sync_status = ?, noo_sync_attempts = 1, noo_sync_started_at = ? WHERE id = ?',
+            [status, mulai, id]
+        )
+    }
+
+    const bacaBaris = async (c, id) => {
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_sync_attempts FROM customers WHERE id = ?',
+            [id]
+        )
+        return row
+    }
+
+    // Semua tes di bawah memakai channel TANPA pemetaan SAP, atau submitter
+    // tanpa sap_slpcode (TINO): kalau guard yang diuji rusak, permintaannya
+    // mentok di 400 pemetaan, tidak pernah sampai ke gateway sungguhan.
+    for (const status of ['SYNCING', 'SYNCED']) {
+        test(`APPROVE pada baris ${status} -> 409, baris tidak berubah`, async () => {
+            await withDb(async (c) => {
+                const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+                dibuat.push(id)
+                await setStatus(c, id, status, 0)
+
+                const res = await post(`/api/noo/${id}/decide`, { action: 'APPROVE' }, JAKARTA)
+
+                assert.strictEqual(res.status, 409, JSON.stringify(res.body))
+                assert.deepStrictEqual({ ...await bacaBaris(c, id) }, { sap_sync_status: status, noo_sync_attempts: 1 })
+            })
+        })
+    }
+
+    test('id tidak dikenal: REJECT -> 404, APPROVE -> 409', async () => {
+        const reject = await post('/api/noo/999999999/decide', { action: 'REJECT', reason: 'x' }, JAKARTA)
+        const approve = await post('/api/noo/999999999/decide', { action: 'APPROVE' }, JAKARTA)
+
+        assert.strictEqual(reject.status, 404, JSON.stringify(reject.body))
+        assert.strictEqual(approve.status, 409, JSON.stringify(approve.body))
+    })
+
+    for (const status of ['SYNCING', 'SYNCED', 'PENDING_APPROVAL', 'REJECTED']) {
+        test(`retry-sync pada baris ${status} -> 409, baris tidak berubah`, async () => {
+            await withDb(async (c) => {
+                const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+                dibuat.push(id)
+                await setStatus(c, id, status, 1)
+
+                const res = await post(`/api/noo/${id}/retry-sync`, {}, JAKARTA)
+
+                assert.strictEqual(res.status, 409, JSON.stringify(res.body))
+                assert.deepStrictEqual({ ...await bacaBaris(c, id) }, { sap_sync_status: status, noo_sync_attempts: 1 })
+            })
+        })
+    }
+
+    test('retry-sync oleh supervisor di LUAR subtree submitter -> 403', async () => {
+        await withDb(async (c) => {
+            const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode, submittedBy: TINO })
+            dibuat.push(id)
+            await setStatus(c, id, 'SYNC_FAILED')
+
+            const res = await post(`/api/noo/${id}/retry-sync`, {}, BANDUNG)
+
+            assert.strictEqual(res.status, 403, JSON.stringify(res.body))
+            assert.deepStrictEqual({ ...await bacaBaris(c, id) }, { sap_sync_status: 'SYNC_FAILED', noo_sync_attempts: 1 })
+        })
+    })
+
+    test('retry-sync oleh role bukan PLAN_WRITER_ROLES -> 403', async () => {
+        await withDb(async (c) => {
+            const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+            dibuat.push(id)
+            await setStatus(c, id, 'SYNC_FAILED')
+
+            const res = await post(`/api/noo/${id}/retry-sync`, {}, MD_USER)
+
+            assert.strictEqual(res.status, 403, JSON.stringify(res.body))
+        })
+    })
+
+    // customers.area_id/channel_id/customer_group_id yang NULL dan yang
+    // menunjuk baris hilang sama-sama berakhir "tidak ditemukan".
+    for (const [nama, opsi, pola] of [
+        ['channel', () => ({ channelId: channelTanpaSapGroupCode }), /channel/i],
+        ['area', () => ({ channelId: channelDenganSapGroupCode, areaId: null }), /area/i],
+        ['customer group', () => ({ channelId: channelDenganSapGroupCode, customerGroupId: null }), /customer group/i],
+    ]) {
+        test(`retry-sync dengan pemetaan ${nama} tidak lengkap -> 400, status TETAP SYNC_FAILED`, async () => {
+            await withDb(async (c) => {
+                const id = await buatNooPending(c, opsi())
+                dibuat.push(id)
+                await setStatus(c, id, 'SYNC_FAILED')
+
+                const res = await post(`/api/noo/${id}/retry-sync`, {}, JAKARTA)
+
+                assert.strictEqual(res.status, 400, JSON.stringify(res.body))
+                assert.match(res.body.message, pola)
+                assert.deepStrictEqual({ ...await bacaBaris(c, id) }, { sap_sync_status: 'SYNC_FAILED', noo_sync_attempts: 1 })
+            })
+        })
+    }
+
+    // SYNCING yatim (proses mati di tengah sinkron) harus LOLOS guard status.
+    // Dibuktikan lewat 400 pemetaan yang diperiksa SESUDAH guard itu, jadi
+    // gateway tidak pernah tersentuh.
+    test('retry-sync pada SYNCING yang sudah basi -> lolos guard status (400 pemetaan, bukan 409)', async () => {
+        await withDb(async (c) => {
+            const id = await buatNooPending(c, { channelId: channelTanpaSapGroupCode })
+            dibuat.push(id)
+            await setStatus(c, id, 'SYNCING', 11)
+
+            const res = await post(`/api/noo/${id}/retry-sync`, {}, JAKARTA)
+
+            assert.strictEqual(res.status, 400, JSON.stringify(res.body))
+            assert.match(res.body.message, /channel/i)
         })
     })
 

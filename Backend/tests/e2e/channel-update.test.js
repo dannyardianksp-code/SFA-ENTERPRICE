@@ -75,7 +75,7 @@ describe('PUT /api/channels/:id', () => {
     })
 
     test('ADMINISTRATOR set sap_group_code -> tersimpan, round-trip lewat GET', async () => {
-        const nilai = 777001
+        const nilai = 102
 
         const put = await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, {
             sap_group_code: nilai,
@@ -92,11 +92,32 @@ describe('PUT /api/channels/:id', () => {
         assert.strictEqual(baca.sap_group_code, nilai)
     })
 
+    test('sap_group_code di luar daftar resmi SAP -> 400, nilai lama tidak berubah', async () => {
+        const awal = await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, { sap_group_code: 104 })
+        assert.strictEqual(awal.status, 200)
+
+        for (const nilai of [101, 109, 999, 'abc', '102x', true, [102], {}]) {
+            const res = await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, { sap_group_code: nilai })
+            assert.strictEqual(res.status, 400, `${JSON.stringify(nilai)}: ${JSON.stringify(res.body)}`)
+        }
+
+        const baca = (await get('/api/channels')).body.find((c) => c.id === channelId)
+        assert.strictEqual(baca.sap_group_code, 104)
+    })
+
+    test('sap_group_code null / string kosong -> dikosongkan; "105" -> diterima sebagai angka', async () => {
+        for (const [kirimNilai, harapan] of [['105', 105], ['', null], [106, 106], [null, null]]) {
+            const res = await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, { sap_group_code: kirimNilai })
+            assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+            assert.strictEqual(res.body.sap_group_code, harapan)
+        }
+    })
+
     test('role bukan USER_MANAGER_ROLES -> 403', async () => {
         // USER_ID berperan MD (bukan ADMINISTRATOR), jadi gerbang
         // USER_MANAGER_ROLES harus menolaknya sebelum menyentuh data.
         const res = await kirim('PUT', `/api/channels/${channelId}`, USER_ID, {
-            sap_group_code: 777002,
+            sap_group_code: 103,
         })
 
         assert.strictEqual(res.status, 403)

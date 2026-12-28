@@ -1,4 +1,4 @@
-const { Op } = require('sequelize')
+const { Op, QueryTypes } = require('sequelize')
 
 const {
     sendError,
@@ -43,6 +43,7 @@ const {
 
 const {
     generateCandidateCardCode,
+    cardCodePrefix,
 } = require('../utils/sapCardCode.util')
 
 const {
@@ -107,6 +108,38 @@ const NOO_SAP_SYNC_STATUSES = [
     'DRY_RUN',
     'SYNCED',
 ]
+
+/**
+ * Nomor urut TERTINGGI yang sudah dipakai di customers.card_code untuk satu
+ * prefix (3 huruf + kode area), atau 0 kalau belum ada -- pola yang sama
+ * dengan nextSequenceForYear untuk kolom `code`. Titik mulai pencarian
+ * kandidat WAJIB dari sini: mulai dari 001 dengan 3 percobaan berarti
+ * outlet ke-4 dengan prefix+area yang sama tidak akan pernah bisa diajukan
+ * (baris REJECTED juga tetap memegang kodenya).
+ *
+ * @param {string} prefix hasil cardCodePrefix
+ * @returns {Promise<number>}
+ */
+const suffixCardCodeTertinggi = async (prefix) => {
+
+    const rows = await db.query(
+        `SELECT MAX(CAST(SUBSTRING(card_code, :awalSuffix) AS UNSIGNED)) AS maxSuffix
+           FROM customers
+          WHERE LEFT(card_code, :panjangPrefix) = :prefix
+            AND SUBSTRING(card_code, :awalSuffix) REGEXP '^[0-9]+$'`,
+        {
+            replacements: {
+                prefix,
+                panjangPrefix: prefix.length,
+                awalSuffix: prefix.length + 1,
+            },
+            type: QueryTypes.SELECT,
+        }
+    )
+
+    return Number(rows[0]?.maxSuffix || 0)
+
+}
 
 exports.create =
 async (req, res) => {
@@ -196,9 +229,14 @@ async (req, res) => {
 
         // SATU loop retry untuk DUA kode sekaligus: code (SFA) dan
         // card_code (kandidat SAP). Tabrakan pada salah satu kolom unique
-        // memicu percobaan berikutnya, yang meregenerasi KEDUANYA --
-        // jaga-jaga submit bersamaan dari nama+area yang identik juga
-        // ikut menggeser nomor urut card_code, bukan cuma code.
+        // memicu percobaan berikutnya, yang membaca ulang nomor tertinggi
+        // KEDUANYA. Batas percobaannya hanya untuk balapan submit
+        // bersamaan, bukan untuk menyisir nomor yang sudah terpakai.
+        const prefixCardCode = cardCodePrefix({
+            storeName: values.name,
+            areaCode: area.code,
+        })
+
         for (let attempt = 1; attempt <= MAX_CODE_ATTEMPTS; attempt++) {
 
             const sequence = await nextSequenceForYear(year)
@@ -211,13 +249,12 @@ async (req, res) => {
                 sequence,
             })
 
-            // generateCandidateCardCode 0-based (attempt 0 -> ...001) --
-            // lihat tests/unit/sapCardCode.util.test.js. Loop di sini
-            // 1-based (mirror customer.controller.js), jadi dikurangi 1.
+            // generateCandidateCardCode 0-based (attempt 0 -> ...001),
+            // jadi nomor tertinggi N menghasilkan urutan N+1.
             const cardCode = generateCandidateCardCode({
                 storeName: values.name,
                 areaCode: area.code,
-                attempt: attempt - 1,
+                attempt: await suffixCardCodeTertinggi(prefixCardCode),
             })
 
             try {
@@ -417,6 +454,30 @@ async (req, res) => {
 const RETRYABLE_SAP_SYNC_STATUSES = ['SYNC_FAILED', 'DRY_RUN']
 
 /**
+ * Umur minimum SYNCING sebelum dianggap yatim. Satu request paling lama
+ * ~75 detik di gateway (3 POST + 2 GET x 15 detik); 10 menit memberi
+ * kelonggaran besar supaya sinkron yang MASIH berjalan tidak pernah
+ * direbut -- itu akan mengirim dua POST untuk outlet yang sama.
+ */
+const BATAS_SYNCING_BASI_MS = 10 * 60 * 1000
+
+/**
+ * SYNCING yang ditinggal mati prosesnya (mis. `pm2 restart` saat deploy di
+ * tengah panggilan gateway). Tanpa ini baris itu hanya bisa dipulihkan lewat
+ * SQL manual. Dipilih berbasis umur, bukan disapu saat startup: sapuan
+ * startup salah begitu ada dua proses backend pada database yang sama.
+ *
+ * Tanpa waktu mulai umurnya tidak diketahui -> dianggap masih berjalan.
+ *
+ * @param {{sap_sync_status:string, noo_sync_started_at:Date|null}} customer
+ * @returns {boolean}
+ */
+const syncingSudahBasi = (customer) =>
+    customer.sap_sync_status === 'SYNCING' &&
+    customer.noo_sync_started_at != null &&
+    Date.now() - new Date(customer.noo_sync_started_at).getTime() > BATAS_SYNCING_BASI_MS
+
+/**
  * Idempotency-Key yang dikirim ke gateway SAP, format PERSIS
  * `noo-{customerId}-attempt-{attempt}` -- `attempt` adalah nilai
  * `noo_sync_attempts` SETELAH increment, bukan sebelum. Gateway
@@ -493,7 +554,11 @@ const catatSyncLog = async ({ customerId, attempt, payload, hasil, errJaringan }
             attempt_number: attempt,
             request_payload: payload,
             response_status: hasil ? hasil.status : null,
-            response_body: hasil ? (hasil.data ?? hasil.error ?? null) : null,
+            // Dry-run ditandai eksplisit: status 2xx-nya sama dengan sukses
+            // sungguhan, dan mungkinSampaiSap harus bisa membedakannya.
+            response_body: hasil?.dryRun
+                ? { dryRun: true, payload: hasil.data }
+                : (hasil?.data ?? hasil?.error ?? null),
             sap_code: hasil?.error?.sap?.code ?? hasil?.error?.code ?? null,
             sap_message:
                 hasil?.error?.sap?.message ??
@@ -512,134 +577,228 @@ const catatSyncLog = async ({ customerId, attempt, payload, hasil, errJaringan }
 }
 
 /**
- * Apakah BusinessPartner `bp` (hasil `getBusinessPartner`) ini kemungkinan
- * besar MILIK NOO ini sendiri, bukan outlet lain yang kebetulan pakai
- * CardCode yang sama?
- *
- * Dipakai SEBELUM memperlakukan error 422 "CardCode sudah ada" sebagai
- * collision genuine yang perlu bump ke kandidat baru -- lihat Important 1
- * review: kalau attempt SEBELUMNYA sukses bikin BP di SAP tapi
- * responsnya tidak pernah sampai ke klien (timeout jaringan), baris NOO
- * ini jatuh ke SYNC_FAILED walau SAP-nya sudah benar. retry-sync
- * berikutnya akan ditolak SAP dengan 422 yang SAMA -- kalau itu dibaca
- * sebagai collision genuine, bump ke CardCode baru akan membuat
- * BusinessPartner KEDUA untuk outlet yang SAMA, melanggar Anti-Goal
- * spec ("klik dobel atau retry jaringan TIDAK BOLEH bikin BusinessPartner
- * dobel di SAP").
- *
- * HASIL TIGA KEADAAN (perbaikan putaran ketiga -- dua keadaan/boolean
- * TIDAK CUKUP: "tidak cocok" dulu mencampur dua situasi yang beda sama
- * sekali -- "terbukti BUKAN milik sendiri" vs "TIDAK BISA DIPASTIKAN sama
- * sekali" -- dan keduanya dulu diperlakukan identik, yaitu "aman
- * di-bump", padahal yang kedua TIDAK aman di-bump):
- *  - `'OWN'`   -- `U_IDU_CC_SALESMAN` (SlpCode submitter) DAN `name`
- *    (nama outlet) SAMA-SAMA ada & cocok di kedua sisi, DAN (`phone` ATAU
- *    `shipTo[0].street`, phone dicoba dulu) JUGA ada & cocok di kedua
- *    sisi -- bukti kuat BP ini milik NOO ini sendiri.
- *  - `'FOREIGN'` -- `U_IDU_CC_SALESMAN` ATAU `name` ada di KEDUA sisi
- *    TAPI SUNGGUH BEDA -- bukti positif BP ini milik entitas lain, aman
- *    di-bump. Phone/address TIDAK dipakai untuk menyimpulkan 'FOREIGN'
- *    (lihat 'UNKNOWN' di bawah) -- field itu boleh berubah/kosong tanpa
- *    berarti outletnya beda.
- *  - `'UNKNOWN'` -- SEMUA kasus lain: field identitas (`U_IDU_CC_SALESMAN`
- *    + `name`) sama sekali tidak ada di respons BP (mis. `{}`), ATAU
- *    salesman+nama cocok tapi phone/address TIDAK BISA dibandingkan
- *    (salah satu/kedua sisi kosong -- phone & address SAMA-SAMA field
- *    opsional di NOO, lihat `validateCreatePayload`) ATAU phone/address
- *    yang bisa dibandingkan ternyata BEDA. TIDAK BOLEH ditafsirkan ke
- *    arah mana pun oleh pemanggil -- bukan 'OWN' (jangan ditandai SYNCED
- *    tanpa bukti), bukan 'FOREIGN' juga (jangan di-bump -- berisiko bikin
- *    BusinessPartner dobel kalau ternyata ini memang punya sendiri dan
- *    phone/address-nya cuma belum terisi/berbeda format/berubah).
- *
- * @param {object|null} bp data dari getBusinessPartner (hasil.data)
- * @param {{submitter:object}} refs
- * @param {{name:string, phone?:string, address?:string}} customer
- * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
+ * Status HTTP yang PASTI berarti attempt itu tidak membuat BusinessPartner.
+ * Selain ini (5xx, 408, 409, tanpa respons, 2xx bukan dry-run) dianggap
+ * mungkin sampai SAP.
  */
-const kemungkinanMilikSendiri = (bp, refs, customer) => {
+const STATUS_PASTI_DITOLAK = [400, 401, 403, 404, 422, 429]
 
-    if (!bp) {
-        return 'UNKNOWN'
+/**
+ * Kolom JSON dibaca sebagai objek di MySQL tapi bisa berupa string di
+ * MariaDB (JSON = LONGTEXT). Yang tidak bisa diurai dianggap tidak ada.
+ */
+const bacaKolomJson = (nilai) => {
+
+    if (typeof nilai !== 'string') {
+        return nilai ?? null
     }
 
-    // String kosong/spasi doang = TIDAK ADA data, sama seperti null -- UDF
-    // yang belum terisi di SAP bukan bukti salesman-nya beda.
-    const slpcodeBp = String(bp.udf?.U_IDU_CC_SALESMAN ?? '').trim()
-    const slpcodeKita = String(refs.submitter?.sap_slpcode ?? '').trim()
-    const slpcodeBisaDibandingkan = slpcodeBp.length > 0 && slpcodeKita.length > 0
-    const slpcodeCocok = slpcodeBisaDibandingkan && slpcodeBp === slpcodeKita
-
-    const namaBp = bp.name
-    const namaKita = customer.name
-    const namaBisaDibandingkan = !!namaBp && !!namaKita
-    const namaCocok =
-        namaBisaDibandingkan &&
-        String(namaBp).trim().toUpperCase() === String(namaKita).trim().toUpperCase()
-
-    // 'FOREIGN' -- bukti POSITIF beda entitas: salesman ATAU nama bisa
-    // dibandingkan (ada di KEDUA sisi) dan SUNGGUH beda. Cukup salah satu
-    // saja yang terbukti beda, tidak perlu keduanya.
-    if ((slpcodeBisaDibandingkan && !slpcodeCocok) || (namaBisaDibandingkan && !namaCocok)) {
-        return 'FOREIGN'
+    try {
+        return JSON.parse(nilai)
+    } catch {
+        return null
     }
-
-    // Dari sini: tidak ada bukti beda. Untuk 'OWN', salesman DAN nama
-    // harus SAMA-SAMA bisa dibandingkan dan SAMA-SAMA cocok -- kalau
-    // salah satu tidak bisa dibandingkan (field identitas tidak ada di
-    // respons BP sama sekali), tidak cukup buat 'OWN', jatuh ke
-    // 'UNKNOWN'.
-    if (!slpcodeCocok || !namaCocok) {
-        return 'UNKNOWN'
-    }
-
-    const hanyaDigit = (s) => String(s ?? '').replace(/\D/g, '')
-    const phoneBp = hanyaDigit(bp.phone)
-    const phoneKita = hanyaDigit(customer.phone)
-
-    if (phoneBp.length > 0 && phoneKita.length > 0) {
-        return phoneBp === phoneKita ? 'OWN' : 'UNKNOWN'
-    }
-
-    const teksRapi = (s) => String(s ?? '').trim().toUpperCase()
-    const alamatBp = teksRapi(bp.shipTo?.[0]?.street)
-    const alamatKita = teksRapi(customer.address)
-
-    if (alamatBp.length > 0 && alamatKita.length > 0) {
-        return alamatBp === alamatKita ? 'OWN' : 'UNKNOWN'
-    }
-
-    // Phone MAUPUN address sama-sama tidak bisa dibandingkan (opsional,
-    // kosong di salah satu/kedua sisi) -- salesman+nama cocok saja TIDAK
-    // CUKUP buat 'OWN' (lihat komentar di atas), dan BUKAN 'FOREIGN' juga
-    // karena tidak ada bukti beda -- 'UNKNOWN'.
-    return 'UNKNOWN'
 
 }
 
 /**
- * Suffix 3-digit numerik di ekor sebuah card_code (format
- * generateCandidateCardCode: `{3 huruf}{areaCode}{3 digit}`), atau
- * `null` kalau 3 karakter terakhirnya bukan digit murni.
+ * Apakah attempt pada baris log ini MUNGKIN sudah membuat BusinessPartner di
+ * SAP? `false` hanya untuk penolakan pasti dan dry-run.
  *
- * @param {string|null|undefined} cardCode
- * @returns {number|null}
+ * @param {{response_status:number|null, response_body:any}} log
+ * @returns {boolean}
  */
-const parseCardCodeSuffix = (cardCode) => {
+const mungkinSampaiSap = (log) => {
 
-    if (typeof cardCode !== 'string') {
-        return null
+    if (STATUS_PASTI_DITOLAK.includes(log.response_status)) {
+        return false
     }
 
-    const suffix = cardCode.slice(-3)
-
-    if (!/^\d{3}$/.test(suffix)) {
-        return null
-    }
-
-    return parseInt(suffix, 10)
+    return bacaKolomJson(log.response_body)?.dryRun !== true
 
 }
+
+/**
+ * Riwayat attempt dari request-request SEBELUMNYA, sebagai bukti apakah NOO
+ * ini sendiri yang mungkin membuat sebuah CardCode di SAP. Attempt di dalam
+ * request yang sedang berjalan tidak perlu ikut: loop hanya berlanjut
+ * setelah 422, jadi semuanya penolakan pasti.
+ *
+ * Penulisan log best-effort (catatSyncLog) dan proses bisa mati sebelum
+ * log ditulis, jadi nomor attempt yang tidak punya log dilaporkan sebagai
+ * `adaLogHilang` -- itu "tidak tahu", bukan "tidak pernah terjadi".
+ *
+ * @param {number} customerId
+ * @param {number} attemptAwal attempt pertama milik request ini
+ * @returns {Promise<{payloadMungkinSampai:object[], adaLogHilang:boolean}>}
+ */
+const bacaRiwayatSync = async (customerId, attemptAwal) => {
+
+    if (attemptAwal <= 1) {
+        return { payloadMungkinSampai: [], adaLogHilang: false }
+    }
+
+    let logs = []
+
+    try {
+
+        logs = await NooSyncLog.findAll({
+            where: {
+                customer_id: customerId,
+                attempt_number: { [Op.lt]: attemptAwal },
+            },
+        })
+
+    } catch (err) {
+
+        // Semua attempt jadi "log hilang" di bawah -> tidak pernah bump.
+        console.error('[NOO SYNC LOG] gagal membaca riwayat', err)
+
+    }
+
+    const tercatat = new Set()
+    const payloadMungkinSampai = []
+
+    for (const log of logs) {
+
+        const payload = bacaKolomJson(log.request_payload)
+
+        // Tanpa cardCode, attempt ini tidak bisa dipasangkan ke kode mana
+        // pun -- sama saja dengan tidak tercatat.
+        if (!payload?.cardCode) {
+            continue
+        }
+
+        tercatat.add(log.attempt_number)
+
+        if (mungkinSampaiSap(log)) {
+            payloadMungkinSampai.push(payload)
+        }
+
+    }
+
+    let adaLogHilang = false
+
+    for (let n = 1; n < attemptAwal; n++) {
+        if (!tercatat.has(n)) adaLogHilang = true
+    }
+
+    return { payloadMungkinSampai, adaLogHilang }
+
+}
+
+/** Kosong/spasi doang = TIDAK ADA data, sama seperti null. */
+const teksRapi = (s) => String(s ?? '').trim().toUpperCase()
+
+const hanyaDigit = (s) => String(s ?? '').replace(/\D/g, '')
+
+/**
+ * Membandingkan BusinessPartner di SAP dengan satu payload POST kita:
+ *  - `'FOREIGN'` -- salesman ATAU nama terisi di kedua sisi dan beda.
+ *  - `'OWN'`     -- salesman DAN nama terisi di kedua sisi dan cocok.
+ *    Dengan `wajibKontak`, telepon (atau alamat kalau telepon tidak bisa
+ *    dibandingkan) juga harus cocok.
+ *  - `'UNKNOWN'` -- selain itu. Telepon/alamat yang beda TIDAK pernah jadi
+ *    bukti FOREIGN.
+ *
+ * @param {object} bp data dari getBusinessPartner
+ * @param {object} payload hasil buildBusinessPartnerPayload
+ * @param {{wajibKontak:boolean}} opsi
+ * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
+ */
+const bandingkanBpDenganPayload = (bp, payload, { wajibKontak }) => {
+
+    // true = cocok, false = beda, null = tidak bisa dibandingkan.
+    const cocok = (a, b) => (a && b ? a === b : null)
+
+    const salesman = cocok(
+        teksRapi(bp.udf?.U_IDU_CC_SALESMAN),
+        teksRapi(payload.udf?.U_IDU_CC_SALESMAN)
+    )
+    const nama = cocok(teksRapi(bp.name), teksRapi(payload.name))
+
+    if (salesman === false || nama === false) {
+        return 'FOREIGN'
+    }
+
+    if (!salesman || !nama) {
+        return 'UNKNOWN'
+    }
+
+    if (!wajibKontak) {
+        return 'OWN'
+    }
+
+    const kontak =
+        cocok(hanyaDigit(bp.phone), hanyaDigit(payload.phone)) ??
+        cocok(teksRapi(bp.shipTo?.[0]?.street), teksRapi(payload.shipTo?.[0]?.street))
+
+    return kontak ? 'OWN' : 'UNKNOWN'
+
+}
+
+/**
+ * Apakah BusinessPartner `bp` yang sudah memegang CardCode kita di SAP
+ * dibuat oleh NOO ini sendiri (attempt sebelumnya sukses di SAP tapi
+ * responsnya tidak pernah sampai)? Salah menjawab FOREIGN berarti bump ke
+ * kode baru dan BusinessPartner DOBEL -- Anti-Goal spec.
+ *
+ * Dibandingkan dengan payload yang BENAR-BENAR DIKIRIM waktu itu
+ * (noo_sync_logs), bukan data customer sekarang: nama/telepon/alamat dan
+ * sap_slpcode submitter bisa diedit selagi baris SYNC_FAILED, dan BP di SAP
+ * tetap memuat data lama.
+ *
+ * Attempt tak pasti yang tercatat untuk CardCode ini sudah jadi bukti kuat,
+ * jadi salesman+nama cocok cukup buat OWN (telepon/alamat opsional di NOO).
+ * Kalau ada attempt tanpa log, isi yang terkirim tidak diketahui: payload
+ * sekarang boleh membuktikan OWN dengan syarat ketat, tapi perbedaan TIDAK
+ * PERNAH dibaca FOREIGN.
+ *
+ * @param {object} bp data dari getBusinessPartner
+ * @param {{payloadMungkinSampai:object[], adaLogHilang:boolean}} bukti sudah disaring untuk CardCode ini
+ * @param {object} payloadSekarang
+ * @returns {'OWN'|'FOREIGN'|'UNKNOWN'}
+ */
+const kemungkinanMilikSendiri = (bp, bukti, payloadSekarang) => {
+
+    const hasil = bukti.payloadMungkinSampai.map(
+        (payload) => bandingkanBpDenganPayload(bp, payload, { wajibKontak: false })
+    )
+
+    if (hasil.includes('OWN')) {
+        return 'OWN'
+    }
+
+    if (bukti.adaLogHilang) {
+        return bandingkanBpDenganPayload(bp, payloadSekarang, { wajibKontak: true }) === 'OWN'
+            ? 'OWN'
+            : 'UNKNOWN'
+    }
+
+    // Harus beda dari SEMUA payload yang mungkin sampai, bukan salah satu.
+    return hasil.length > 0 && hasil.every((h) => h === 'FOREIGN')
+        ? 'FOREIGN'
+        : 'UNKNOWN'
+
+}
+
+/**
+ * HEURISTIK COLLISION CARD_CODE -- BELUM DIVALIDASI lawan pesan error SAP
+ * asli (lihat spec "What's left to the builder"). Asumsi sementara: 422
+ * dengan pesan "exists"/"sudah ada"/"duplicate". Bentuk negatifnya ("Sales
+ * employee does not exist") adalah error mapping, bukan collision, jadi
+ * dibuang dulu sebelum dicocokkan. Kalau asumsinya salah, baris jatuh ke
+ * SYNC_FAILED biasa -- gagalnya AMAN, cuma kurang otomatis.
+ *
+ * @param {number} status
+ * @param {string} pesan
+ * @returns {boolean}
+ */
+const kemungkinanCollisionCardCode = (status, pesan) =>
+    status === 422 &&
+    /\bexists?\b|sudah ada|duplicate/i.test(
+        pesan.replace(/(?:not|n['\u2019]t|never|no longer)\s+(?:yet\s+)?exists?\b/gi, '')
+    )
 
 /**
  * Badan "panggil gateway dan interpretasikan hasilnya", DIPAKAI BERSAMA
@@ -667,52 +826,56 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
     let attempt = attemptAwal
     let cardCode = customer.card_code
 
-    // Indeks 0-based TERTINGGI yang sudah dipakai generateCandidateCardCode
-    // sejauh ini, dilacak TERPISAH dari `attempt` (Critical 1 review,
-    // DAN perbaikan putaran kedua -- lihat di bawah).
-    //
-    // DISEED dari suffix NUMERIK card_code SAAT INI (customer.card_code),
-    // BUKAN dari `attempt - 1`. `attempt` (noo_sync_attempts) dan suffix
-    // card_code adalah DUA PENCACAH YANG TERPISAH: exports.create punya
-    // loop retry-nya SENDIRI (MAX_CODE_ATTEMPTS lokal di situ) yang bisa
-    // sudah membawa card_code ke suffix 002/003 SEMENTARA noo_sync_attempts
-    // masih 0 -- keduanya tidak pernah dijamin sinkron. Kalau index di
-    // sini tetap diseed dari `attempt - 1`, bump pertama akan
-    // meregenerasi suffix 001 (atau mengulang suffix yang SUDAH baru saja
-    // ditolak SAP), bukan benar-benar maju. Suffix aktual card_code
-    // SELALU mencerminkan kandidat TERTINGGI yang pernah dipakai baris
-    // ini, dari sumber APA PUN (create, atau bump sebelumnya) -- itulah
-    // satu-satunya sumber kebenaran yang benar buat titik mulai di sini.
-    //
-    // Fallback ke `attempt - 1` HANYA kalau card_code tidak ada / bukan
-    // berformat 3-digit di ekornya (seharusnya tidak pernah terjadi untuk
-    // baris NOO yang sah, tapi gagal tertutup ke sesuatu yang masuk akal
-    // lebih baik daripada melempar di sini).
-    const suffixSaatIni = parseCardCodeSuffix(customer.card_code)
-    let indeksKandidatTertinggi = suffixSaatIni !== null ? suffixSaatIni - 1 : attempt - 1
+    // Dihitung per request, TERPISAH dari `attempt` (noo_sync_attempts):
+    // yang itu pencacah seumur hidup baris untuk Idempotency-Key dan tidak
+    // pernah reset, jadi memakainya sebagai batas bump membuat baris yang
+    // sudah beberapa kali di-retry tidak akan pernah bisa bump lagi.
+    let jumlahPost = 0
+
+    // Dibaca sekali, hanya kalau memang ada collision.
+    let riwayat = null
+
+    // Nomor urut TERTINGGI yang sudah dicoba request ini, supaya kandidat
+    // yang baru saja tertabrak tidak diulang.
+    let suffixTertinggiDicoba = 0
 
     /**
      * Mencari kandidat card_code BERIKUTNYA yang tersedia secara LOKAL
      * (tidak dipegang baris customer lain) dan menulisnya ke DB bersama
-     * `noo_sync_attempts` -- dibatasi MAX_CODE_ATTEMPTS percobaan lokal
-     * (Critical 1 review: SequelizeUniqueConstraintError pada tulisan
-     * ini TIDAK BOLEH propagate ke luar jalankanSinkronKeSap, itu akan
-     * membuat baris tersangkut di SYNCING karena transaksi kedua tidak
-     * pernah dijalankan).
+     * `noo_sync_attempts`. Mulai dari nomor tertinggi yang ada di tabel
+     * (baris ini sendiri termasuk di dalamnya); MAX_CODE_ATTEMPTS percobaan
+     * hanya untuk balapan dengan request lain.
      *
-     * @returns {Promise<string|null>} cardCode baru yang BERHASIL ditulis, atau null kalau semua kandidat dalam budget ini sudah tertabrak index unik lokal juga.
+     * SequelizeUniqueConstraintError TIDAK BOLEH propagate ke luar
+     * jalankanSinkronKeSap (Critical 1 review).
+     *
+     * @param {number} attemptBaru
+     * @returns {Promise<string|null>} cardCode baru yang BERHASIL ditulis, atau null kalau semua percobaan tertabrak index unik lokal.
      */
-    const bumpKeKandidatBerikutnya = async () => {
+    const bumpKeKandidatBerikutnya = async (attemptBaru) => {
+
+        const sumber = { storeName: customer.name, areaCode: refs.area.code }
+        const prefix = cardCodePrefix(sumber)
+
+        // Dari kode baris ini sendiri juga, bukan hanya hasil query --
+        // kandidat baru tidak boleh pernah mundur ke nomor yang baru
+        // ditolak. Prefix-nya bisa beda kalau nama outlet diedit sejak
+        // diajukan; melompati beberapa nomor tidak merugikan.
+        const [ekor] = String(cardCode ?? '').match(/\d+$/) || []
+
+        suffixTertinggiDicoba = Math.max(suffixTertinggiDicoba, Number(ekor || 0))
 
         for (let percobaanLokal = 0; percobaanLokal < MAX_CODE_ATTEMPTS; percobaanLokal++) {
 
-            indeksKandidatTertinggi += 1
+            const suffixTertinggi = Math.max(
+                suffixTertinggiDicoba,
+                await suffixCardCodeTertinggi(prefix)
+            )
 
-            const kandidat = generateCandidateCardCode({
-                storeName: customer.name,
-                areaCode: refs.area.code,
-                attempt: indeksKandidatTertinggi,
-            })
+            // 0-based: attempt N -> urutan N+1.
+            const kandidat = generateCandidateCardCode({ ...sumber, attempt: suffixTertinggi })
+
+            suffixTertinggiDicoba = suffixTertinggi + 1
 
             try {
 
@@ -723,7 +886,7 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
                 // hanya menambah round-trip tanpa mengubah keamanan
                 // konkurensinya.
                 await Customer.update(
-                    { noo_sync_attempts: attempt, card_code: kandidat },
+                    { noo_sync_attempts: attemptBaru, card_code: kandidat },
                     { where: { id: customer.id } }
                 )
 
@@ -735,9 +898,8 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
                     throw err
                 }
 
-                // Kandidat ini SUDAH dipakai baris customer LAIN (unique
-                // index migration 034) -- lanjut ke indeks berikutnya,
-                // BUKAN propagate (Critical 1).
+                // Direbut baris customer LAIN di antara baca dan tulis --
+                // lanjut ke nomor berikutnya.
 
             }
 
@@ -758,6 +920,8 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
         const payload = buildBusinessPartnerPayload(payloadCustomer, refs)
         const idempotencyKey = buildIdempotencyKey(customer.id, attempt)
+
+        jumlahPost += 1
 
         let hasil = null
         let errJaringan = null
@@ -836,18 +1000,7 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
         // hasil.ok === false dari sini ke bawah.
         const pesanError = hasil.error?.sap?.message || hasil.error?.message || ''
 
-        // HEURISTIK COLLISION CARD_CODE -- BELUM DIVALIDASI lawan pesan
-        // error SAP asli (lihat spec "What's left to the builder").
-        // Asumsi sementara: SAP menjawab 422 dengan pesan yang menyebut
-        // "exist"/"sudah ada"/"duplicate" saat CardCode sudah dipakai.
-        // Kalau asumsi ini salah, baris NOO akan jatuh ke SYNC_FAILED
-        // biasa (retryable manual lewat retry-sync) -- bukan silent
-        // loop atau data salah, jadi gagalnya AMAN, cuma kurang otomatis.
-        const kemungkinanCollision =
-            hasil.status === 422 &&
-            /exist|sudah ada|duplicate/i.test(pesanError)
-
-        if (kemungkinanCollision) {
+        if (kemungkinanCollisionCardCode(hasil.status, pesanError)) {
 
             // Important 1 review (Anti-Goal spec: "klik dobel atau retry
             // jaringan TIDAK BOLEH bikin BusinessPartner dobel di SAP"):
@@ -856,26 +1009,28 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
             // bilang "sudah ada" itu justru milik NOO ini SENDIRI dari
             // attempt sebelumnya (client timeout padahal SAP-nya sukses).
             //
-            // DIJALANKAN TANPA DIGATE oleh `attempt < MAX_CODE_ATTEMPTS`
-            // (perbaikan putaran kedua -- bug baru yang sempat masuk):
-            // mengonfirmasi kepemilikan BUKAN "percobaan" yang dibatasi
-            // budget, ini pemeriksaan FAKTA yang bisa menyelesaikan baris
-            // jadi SYNCED bahkan di attempt TERAKHIR. Kalau ini digate
-            // oleh budget yang sama dengan bump, begitu budget habis
-            // (noo_sync_attempts KUMULATIF lintas retry-sync manual,
-            // tidak pernah reset) pengecekan ini TIDAK PERNAH jalan lagi
-            // walau BP-nya memang sudah ada -- baris permanen SYNC_FAILED
-            // tanpa jalan balik lewat API.
-            //
-            // attempt === 1 DIKECUALIKAN (tidak memanggil GET sama
-            // sekali): pada percobaan PERTAMA tidak mungkin ada percobaan
-            // SEBELUMNYA oleh NOO ini yang sudah sukses di SAP, jadi
-            // collision di sini SELALU tentang entitas lain -- tidak
-            // ambigu, tidak perlu diverifikasi.
+            // TIDAK digate oleh batas bump: ini pemeriksaan fakta yang bisa
+            // menyelesaikan baris jadi SYNCED di percobaan mana pun.
+            riwayat ??= await bacaRiwayatSync(customer.id, attemptAwal)
+
+            const bukti = {
+                payloadMungkinSampai: riwayat.payloadMungkinSampai.filter(
+                    (p) => p.cardCode === cardCode
+                ),
+                adaLogHilang: riwayat.adaLogHilang,
+            }
+
+            // Semua attempt sebelumnya tercatat dan tidak satu pun untuk
+            // CardCode ini yang mungkin sampai SAP -> BP itu mustahil
+            // buatan NOO ini, tidak perlu ditanyakan ke SAP. Attempt
+            // pertama selalu masuk sini.
+            const mustahilMilikSendiri =
+                bukti.payloadMungkinSampai.length === 0 && !bukti.adaLogHilang
+
             let bpCheck = null
             let bpCheckError = null
 
-            if (attempt > 1) {
+            if (!mustahilMilikSendiri) {
 
                 try {
 
@@ -893,19 +1048,9 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             }
 
-            // Perbaikan putaran ketiga: kemungkinanMilikSendiri sekarang
-            // mengembalikan TIGA keadaan ('OWN'/'FOREIGN'/'UNKNOWN'), BUKAN
-            // boolean -- "gagal dikonfirmasi OWN" dan "terbukti FOREIGN"
-            // dulu sama-sama jatuh ke "negasi dari OWN" dan diperlakukan
-            // SAMA (aman di-bump), padahal 'UNKNOWN' (mis. phone/address
-            // kosong di kedua sisi -- keduanya field OPSIONAL di NOO, lihat
-            // validateCreatePayload -- atau respons BP tidak punya field
-            // identitas sama sekali) sama sekali TIDAK aman di-bump: kalau
-            // BP itu ternyata memang milik NOO ini sendiri, bump akan bikin
-            // BusinessPartner KEDUA untuk outlet yang sama.
             const statusKepemilikan =
                 (!bpCheckError && bpCheck?.ok && bpCheck.data)
-                    ? kemungkinanMilikSendiri(bpCheck.data, refs, customer)
+                    ? kemungkinanMilikSendiri(bpCheck.data, bukti, payload)
                     : null
 
             if (statusKepemilikan === 'OWN') {
@@ -921,36 +1066,22 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             // "Aman di-bump" HANYA kalau ada BUKTI POSITIF CardCode ini
             // BUKAN milik NOO ini sendiri -- bukan sekadar "gagal
-            // dikonfirmasi OWN" (perbaikan putaran kedua: {ok:false} dari
-            // getBusinessPartner BUKAN sinyal "tidak ada", itu gateway
-            // GAGAL MENJAWAB -- 429/500/502/503/401/403 semua bisa muncul
-            // di sini; perbaikan putaran ketiga: 'UNKNOWN' dari
-            // kemungkinanMilikSendiri JUGA bukan sinyal aman -- dulu
-            // SEMUANYA salah diperlakukan sama seperti "tidak ditemukan,
-            // aman bump"):
-            //  - attempt === 1 (tidak mungkin ambigu, lihat komentar di
-            //    atas), ATAU
-            //  - GET EKSPLISIT bilang TIDAK ADA (`!bpCheck.ok &&
-            //    bpCheck.status === 404` -- lihat getBusinessPartner di
-            //    sapGateway.service.js: non-2xx APA PUN, termasuk 404,
-            //    masuk cabang `{ok:false}`, jadi 404 harus dicek lewat
-            //    `status`, BUKAN lewat `ok`), ATAU
-            //  - GET berhasil, balas data BP sungguhan, DAN
-            //    kemungkinanMilikSendiri mengembalikan 'FOREIGN' (bukti
-            //    POSITIF beda entitas, bukan cuma "tidak match").
+            // dikonfirmasi OWN":
+            //  - riwayat membuktikan mustahil (lihat di atas), ATAU
+            //  - GET EKSPLISIT bilang TIDAK ADA (404 -- dicek lewat
+            //    `status`, karena non-2xx APA PUN masuk {ok:false}), ATAU
+            //  - BP-nya terbukti 'FOREIGN'.
             // SETIAP hasil lain (gagal jaringan verifikasi, {ok:false}
-            // dengan status SELAIN 404, ATAU 'UNKNOWN') TIDAK BOLEH
-            // dianggap aman -- bukan tebak-tebakan, berhenti SYNC_FAILED.
+            // dengan status SELAIN 404, ATAU 'UNKNOWN') berhenti di
+            // SYNC_FAILED, tidak ditebak.
             const terbuktiBukanMilikSendiri =
-                attempt === 1 ||
+                mustahilMilikSendiri ||
                 (!bpCheckError && !!bpCheck && !bpCheck.ok && bpCheck.status === 404) ||
                 statusKepemilikan === 'FOREIGN'
 
-            if (terbuktiBukanMilikSendiri && attempt < MAX_CODE_ATTEMPTS) {
+            if (terbuktiBukanMilikSendiri && jumlahPost < MAX_CODE_ATTEMPTS) {
 
-                attempt += 1
-
-                const kandidatBaru = await bumpKeKandidatBerikutnya()
+                const kandidatBaru = await bumpKeKandidatBerikutnya(attempt + 1)
 
                 if (kandidatBaru === null) {
 
@@ -969,6 +1100,10 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
                 }
 
+                // Baru dinaikkan setelah kandidatnya benar-benar tertulis:
+                // nomor attempt yang tidak pernah di-POST tidak akan punya
+                // log, dan bacaRiwayatSync membacanya sebagai log hilang.
+                attempt += 1
                 cardCode = kandidatBaru
 
                 continue
@@ -982,8 +1117,8 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
                 // CardCode baru di sini BERISIKO bikin BP dobel kalau
                 // ternyata collision ini memang punya sendiri; mengaku
                 // SYNCED tanpa bukti juga berisiko salah. Berhenti,
-                // SYNC_FAILED, biar manusia yang cek manual lewat
-                // retry-sync setelah jaringan pulih.
+                // SYNC_FAILED, bisa diulang lewat retry-sync setelah
+                // jaringan pulih.
                 return {
                     finalStatus: 'SYNC_FAILED',
                     cardCode,
@@ -1004,22 +1139,22 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
                 //    menjawab pertanyaan "ini punya siapa", bukan menjawab
                 //    "tidak ada".
                 //  - bpCheck balas data BP sungguhan TAPI
-                //    kemungkinanMilikSendiri mengembalikan 'UNKNOWN' --
-                //    salesman+nama cocok tapi phone/address tidak bisa
-                //    dibandingkan (atau beda), ATAU respons BP tidak punya
-                //    field identitas sama sekali -- tidak terbukti milik
-                //    sendiri, TAPI juga tidak terbukti bukan.
+                //    kemungkinanMilikSendiri mengembalikan 'UNKNOWN' -- ada
+                //    attempt tanpa log yang datanya tidak cocok penuh, ATAU
+                //    respons BP tidak punya field identitas -- tidak
+                //    terbukti milik sendiri, TAPI juga tidak terbukti bukan.
+                //    retry-sync saja tidak mengubah jawaban ini; perlu
+                //    dicek langsung di SAP.
                 // Diam-diam menganggap salah satu dari ini "aman di-bump"
                 // adalah PERSIS pelanggaran Anti-Goal yang mau dicegah
-                // fungsi ini -- berhenti, SYNC_FAILED, biar manusia yang
-                // cek manual lewat retry-sync.
+                // fungsi ini -- berhenti, SYNC_FAILED.
                 return {
                     finalStatus: 'SYNC_FAILED',
                     cardCode,
                     attempt,
                     errorMessage:
                         statusKepemilikan === 'UNKNOWN'
-                            ? `Tidak bisa memastikan apakah CardCode ${cardCode} di SAP adalah milik NOO ini sendiri atau outlet lain (data identitas tidak cukup untuk dibandingkan) -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`
+                            ? `Tidak bisa memastikan apakah CardCode ${cardCode} di SAP adalah milik NOO ini sendiri atau outlet lain (data identitas atau riwayat sinkron tidak cukup) -- cek langsung di SAP; dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`
                             : `Tidak bisa memastikan status CardCode ${cardCode} di SAP (verifikasi membalas status ${bpCheck?.status ?? 'tidak diketahui'}, bukan "tidak ditemukan") -- dihentikan untuk mencegah BusinessPartner dobel, bukan ditebak.`,
                     requestId: hasil.requestId,
                     httpStatus: hasil.status,
@@ -1027,9 +1162,9 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
 
             }
 
-            // terbuktiBukanMilikSendiri true TAPI budget attempt sudah
-            // habis (attempt >= MAX_CODE_ATTEMPTS) -- jatuh ke return
-            // generik di bawah.
+            // terbuktiBukanMilikSendiri true TAPI jatah POST request ini
+            // sudah habis -- jatuh ke return generik di bawah. retry-sync
+            // berikutnya dapat jatah baru.
 
         }
 
@@ -1194,8 +1329,8 @@ const bentukResponseSinkron = (row, hasilSinkron) => ({
  * review) -- apa pun yang gagal di jalur ini (error tak terduga di
  * jalankanSinkronKeSap, lock conflict ATAU error lain non-lock di
  * transaksi kedua, dst) TIDAK BOLEH membiarkan baris tersangkut di
- * SYNCING selamanya: retrySync menolak baris yang masih SYNCING, jadi
- * tanpa jaring ini satu-satunya jalan balik adalah SQL manual.
+ * SYNCING: retrySync menolak baris SYNCING yang belum basi, jadi
+ * tanpa jaring ini baris baru bisa diulang setelah BATAS_SYNCING_BASI_MS.
  * Best-effort, NON-transaksional, DIJAGA WHERE supaya jadi no-op kalau
  * ternyata baris ini sudah diselesaikan request lain di antara saat
  * tulisan ini dan percobaan jaring pengaman.
@@ -1312,6 +1447,10 @@ async (req, res) => {
                 {
                     sap_sync_status: 'REJECTED',
                     noo_rejected_reason: reason,
+                    // Baris ditolak tetap ada sebagai jejak audit, tapi
+                    // tidak boleh muncul sebagai outlet aktif (Nearby,
+                    // picker, dashboard).
+                    status: 'INACTIVE',
                     noo_decided_by: req.user.id,
                     noo_decided_at: new Date(),
                 },
@@ -1387,6 +1526,7 @@ async (req, res) => {
                     {
                         noo_sync_attempts: attempt,
                         sap_sync_status: 'SYNCING',
+                        noo_sync_started_at: new Date(),
                         noo_decided_by: req.user.id,
                         noo_decided_at: new Date(),
                     },
@@ -1435,7 +1575,7 @@ async (req, res) => {
 }
 
 // ======================
-// RETRY SYNC -- untuk baris SYNC_FAILED / DRY_RUN
+// RETRY SYNC -- untuk baris SYNC_FAILED / DRY_RUN / SYNCING yatim
 // ======================
 
 exports.retrySync =
@@ -1485,11 +1625,16 @@ async (req, res) => {
                 }
 
                 // Pengecekan status PERSIS pola approve (lihat Review
-                // Focus #1) -- hanya SYNC_FAILED/DRY_RUN yang boleh
-                // di-retry. Baris yang sedang SYNCING (termasuk karena
-                // approve/retry lain sedang berjalan) ditolak 409 di sini,
-                // SEBELUM pernah menyentuh gateway.
-                if (!RETRYABLE_SAP_SYNC_STATUSES.includes(customer.sap_sync_status)) {
+                // Focus #1) -- hanya SYNC_FAILED/DRY_RUN, atau SYNCING yang
+                // sudah pasti yatim (syncingSudahBasi). Baris yang sedang
+                // SYNCING karena approve/retry lain masih berjalan ditolak
+                // 409 di sini, SEBELUM pernah menyentuh gateway. Attempt
+                // yatim tidak punya log, jadi bacaRiwayatSync otomatis
+                // memperlakukannya sebagai mungkin sudah sampai SAP.
+                if (
+                    !RETRYABLE_SAP_SYNC_STATUSES.includes(customer.sap_sync_status) &&
+                    !syncingSudahBasi(customer)
+                ) {
                     return {
                         status: 409,
                         message: 'NOO ini tidak dalam status yang bisa disinkron ulang.',
@@ -1511,6 +1656,7 @@ async (req, res) => {
                     {
                         noo_sync_attempts: attempt,
                         sap_sync_status: 'SYNCING',
+                        noo_sync_started_at: new Date(),
                     },
                     { transaction: t }
                 )
@@ -1560,3 +1706,5 @@ exports.buildBusinessPartnerPayload = buildBusinessPartnerPayload
 // cabang dryRun) bisa diuji unit tanpa DB/HTTP sungguhan, lewat mock
 // globalThis.fetch -- lihat tests/unit/noo.controller.test.js.
 exports.__jalankanSinkronKeSap = jalankanSinkronKeSap
+exports.__syncingSudahBasi = syncingSudahBasi
+exports.__BATAS_SYNCING_BASI_MS = BATAS_SYNCING_BASI_MS

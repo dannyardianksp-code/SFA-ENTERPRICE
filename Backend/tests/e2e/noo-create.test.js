@@ -197,6 +197,41 @@ describe('POST /api/noo', () => {
         )
     })
 
+    // Dulu pencarian urutan selalu mulai dari 001 dan menyerah setelah 3
+    // percobaan, jadi outlet ke-4 dengan prefix+area sama selalu 500.
+    test('prefix+area yang sudah punya 001-003 (termasuk yang REJECTED) -> NOO berikutnya 004, lalu 005', async () => {
+        const prefix = await (async () => {
+            const c = await db()
+            try {
+                const [[baris]] = await c.query('SELECT code FROM areas WHERE id = ?', [opts.areas[0].id])
+                const awalan = 'ZQX' + baris.code.toUpperCase()
+
+                const [[ada]] = await c.query('SELECT COUNT(*) AS n FROM customers WHERE card_code LIKE ?', [awalan + '%'])
+                assert.strictEqual(Number(ada.n), 0, 'prefix fixture sudah terpakai -- tes ini tidak membuktikan apa pun')
+
+                for (const [suffix, status] of [['001', 'SYNCED'], ['002', 'REJECTED'], ['003', 'PENDING_APPROVAL']]) {
+                    const [hasil] = await c.query(
+                        'INSERT INTO customers (name, card_code, sap_sync_status, noo_submitted_by) VALUES (?, ?, ?, ?)',
+                        ['ZQX CLAUDE FIXTURE ' + suffix, awalan + suffix, status, USER_ID]
+                    )
+                    dibuat.push(hasil.insertId)
+                }
+
+                return awalan
+            } finally {
+                await c.end()
+            }
+        })()
+
+        for (const suffix of ['004', '005']) {
+            const res = await post('/api/noo', payloadValid({ name: 'TOKO ZQX CLAUDE' }), { userId: USER_ID })
+            if (res.body?.id) dibuat.push(res.body.id)
+
+            assert.strictEqual(res.status, 201, JSON.stringify(res.body))
+            assert.strictEqual(res.body.card_code, prefix + suffix)
+        }
+    })
+
 })
 
 // Id user tetap (dev database tidak dihapus/dibuat ulang antar sesi, sama

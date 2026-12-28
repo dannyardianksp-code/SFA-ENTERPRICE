@@ -33,6 +33,7 @@ const Customer = db.define('Customer', {
     noo_decided_at: DataTypes.DATE,
     noo_rejected_reason: DataTypes.TEXT,
     noo_sync_attempts: DataTypes.INTEGER,
+    noo_sync_started_at: DataTypes.DATE,
 
     // Diisi manual oleh controller update, bukan oleh Sequelize.
     // `timestamps: false` dipertahankan: menyalakannya memaksa adanya

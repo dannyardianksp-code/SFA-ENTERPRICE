@@ -2,14 +2,12 @@
 const COMMON_WORDS = new Set(['TOKO', 'WARUNG', 'UD', 'CV', 'PT'])
 
 /**
- * Kandidat CardCode SAP untuk customer NOO.
- * Format: {3 huruf nama toko}{areaCode}{urutan 3 digit}, semua huruf besar.
- * attempt 0 -> urutan 001, attempt 1 -> 002, dst.
+ * Bagian CardCode sebelum nomor urut: {3 huruf nama toko}{areaCode}.
  *
- * @param {{storeName: string, areaCode: string, attempt: number}} params
+ * @param {{storeName: string, areaCode: string}} params
  * @returns {string}
  */
-function generateCandidateCardCode({ storeName, areaCode, attempt }) {
+function cardCodePrefix({ storeName, areaCode }) {
   const tokens = String(storeName ?? '').toUpperCase().split(/\s+/)
 
   let letters = ''
@@ -22,9 +20,23 @@ function generateCandidateCardCode({ storeName, areaCode, attempt }) {
   }
 
   const three = letters.slice(0, 3).padEnd(3, 'X')
-  const urutan = String(attempt + 1).padStart(3, '0')
 
-  return `${three}${String(areaCode ?? '').toUpperCase()}${urutan}`
+  return `${three}${String(areaCode ?? '').toUpperCase()}`
 }
 
-module.exports = { generateCandidateCardCode }
+/**
+ * Kandidat CardCode SAP untuk customer NOO.
+ * Format: {3 huruf nama toko}{areaCode}{urutan 3 digit}, semua huruf besar.
+ * attempt 0 -> urutan 001, attempt 1 -> 002, dst. Di atas 999 urutannya
+ * melebar jadi 4 digit, tidak dipotong.
+ *
+ * @param {{storeName: string, areaCode: string, attempt: number}} params
+ * @returns {string}
+ */
+function generateCandidateCardCode({ storeName, areaCode, attempt }) {
+  const urutan = String(attempt + 1).padStart(3, '0')
+
+  return `${cardCodePrefix({ storeName, areaCode })}${urutan}`
+}
+
+module.exports = { generateCandidateCardCode, cardCodePrefix }

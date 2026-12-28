@@ -38,11 +38,11 @@ Mount lengkapnya ada di `src/app.js`.
 
 | Method | Path | Keterangan |
 |---|---|---|
-| POST | `/noo` | Role lapangan (MD/SPG/SALES) saja. Payload sama dengan `POST /customers` (lihat `customer.controller.js validateCreatePayload`). Bikin baris `customers` baru, `sap_sync_status = PENDING_APPROVAL`, `card_code` kandidat SAP auto-generate (3 huruf nama toko + kode area + urutan 3 digit, auto-bump kalau tabrakan lokal). |
+| POST | `/noo` | Role lapangan (MD/SPG/SALES) saja. Payload sama dengan `POST /customers` (lihat `customer.controller.js validateCreatePayload`). Bikin baris `customers` baru, `sap_sync_status = PENDING_APPROVAL`, `card_code` kandidat SAP auto-generate (3 huruf nama toko + kode area + urutan 3 digit, lanjut dari nomor tertinggi yang sudah dipakai untuk prefix+area yang sama). |
 | GET | `/noo` | Supervisor ke atas (`PLAN_WRITER_ROLES`), disaring subtree hierarki. `?status=` salah satu dari `PENDING_APPROVAL\|REJECTED\|SYNCING\|SYNC_FAILED\|DRY_RUN\|SYNCED` (TANPA `NOT_SYNCED` -- itu customer biasa, bukan baris NOO). |
 | GET | `/noo/:id` | Supervisor ke atas, dibatasi subtree submitter (`noo_submitted_by`) -- 403 kalau di luar jangkauan, 404 kalau bukan baris NOO. |
-| POST | `/noo/:id/decide` | Supervisor ke atas, dibatasi subtree submitter (403 kalau di luar jangkauan). Body `{action: 'APPROVE'\|'REJECT', reason?}`. `REJECT` cuma ubah status (409 kalau NOO sudah diproses). `APPROVE` trigger panggilan SINKRON ke SAP Gateway (`POST /sap/business-partners`) -- row di-set `SYNCING` dulu baru dipanggil gatewaynya; hasil akhir (`SYNCED`/`DRY_RUN`/`SYNC_FAILED`) dibalas di `sapSync` pada body respons (HTTP tetap 200 selama request decide-nya sendiri valid). 400 kalau `channel` belum ada `sap_group_code` atau submitter belum ada `sap_slpcode` (NOO tetap `PENDING_APPROVAL`, tidak berubah). |
-| POST | `/noo/:id/retry-sync` | Sinkron ulang manual, cuma buat baris `SYNC_FAILED`/`DRY_RUN` (409 selain itu, termasuk `SYNCING` -- lagi diproses request lain). Supervisor ke atas, dibatasi subtree submitter sama seperti `/decide`. Bentuk respons sama (`sapSync`). |
+| POST | `/noo/:id/decide` | Supervisor ke atas, dibatasi subtree submitter (403 kalau di luar jangkauan). Body `{action: 'APPROVE'\|'REJECT', reason?}`. `REJECT` mengubah `sap_sync_status` jadi `REJECTED` dan `status` customer jadi `INACTIVE`, tanpa memanggil gateway (409 kalau NOO sudah diproses). Id tidak dikenal: `REJECT` balas 404, `APPROVE` balas 409. `APPROVE` trigger panggilan SINKRON ke SAP Gateway (`POST /sap/business-partners`) -- row di-set `SYNCING` dulu baru dipanggil gatewaynya; hasil akhir (`SYNCED`/`DRY_RUN`/`SYNC_FAILED`) dibalas di `sapSync` pada body respons (HTTP tetap 200 selama request decide-nya sendiri valid). 400 kalau `channel` belum ada `sap_group_code`, submitter belum ada `sap_slpcode`, atau area/customer group NOO tidak ditemukan (NOO tetap `PENDING_APPROVAL`, tidak berubah). `APPROVE` balas 503 + `Retry-After` kalau barisnya sedang dikunci request lain. |
+| POST | `/noo/:id/retry-sync` | Sinkron ulang manual, cuma buat baris `SYNC_FAILED`/`DRY_RUN`, atau `SYNCING` yang sudah lebih dari 10 menit (prosesnya mati di tengah jalan, mis. restart saat deploy). Selain itu 409, termasuk `SYNCING` yang masih berjalan dan id tidak dikenal. 400 (pemetaan SAP/area/customer group belum lengkap, status tidak berubah) dan 503 (konflik lock) sama seperti `/decide`. Supervisor ke atas, dibatasi subtree submitter sama seperti `/decide`. Bentuk respons sama (`sapSync`). |
 
 Status `sap_sync_status` di atas tidak ada job/cron otomatis -- retry memang cuma manual lewat `retry-sync`. Setiap percobaan sinkron (sukses/gagal) tercatat 1 baris di tabel `noo_sync_logs` (tidak ada endpoint baca untuk tabel ini, akses langsung lewat DB kalau perlu audit).
 
@@ -119,7 +119,7 @@ Field bertipe PHOTO di dalam `field_values` (termasuk kolom legacy `photo_url`) 
 | PUT | `/users/:id/status` | Aktif/nonaktifkan, admin-only. |
 | GET | `/users/template` | Unduh template Excel (HARUS tetap di atas `GET /:id` di routes). |
 | GET | `/users/:id` | |
-| PUT | `/users/:id` | Admin-only. `name` dipaksa huruf besar kalau dikirim. |
+| PUT | `/users/:id` | Admin-only. `name` dipaksa huruf besar kalau dikirim. `sap_slpcode` (opsional, null/kosong = hapus): SlpCode SAP user ini, wajib ada sebelum NOO yang dia ajukan bisa di-approve. |
 | PUT | `/users/:id/reset-password` | Admin-only. |
 | POST | `/users/upload` | Import Excel massal, admin-only. `name` dipaksa huruf besar. |
 | GET | `/users/:id/areas` | Mounted bareng `/api/users` (file `userArea.routes.js`). |
@@ -139,7 +139,7 @@ Field bertipe PHOTO di dalam `field_values` (termasuk kolom legacy `photo_url`) 
 |---|---|---|
 | GET | `/channels` | |
 | POST | `/channels` | Admin-only. Field: `code, name`. |
-| PUT | `/channels/:id` | Admin-only. |
+| PUT | `/channels/:id` | Admin-only. Field: `code, name, sap_group_code`. `sap_group_code` = customer group SAP, salah satu dari `100, 102-108` atau null/kosong (selain itu 400); wajib ada sebelum NOO di channel ini bisa di-approve. |
 | DELETE | `/channels/:id` | Admin-only, ditolak kalau masih dipakai Area/Class/Activity/User. |
 
 ## Class
