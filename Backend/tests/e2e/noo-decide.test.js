@@ -95,6 +95,7 @@ describe('POST /api/noo/:id/decide', () => {
     const dibuat = []
     let channelTanpaSapGroupCode
     let channelDenganSapGroupCode
+    let submitterDenganSlpcode
 
     before(async () => {
         const c = await db()
@@ -118,6 +119,16 @@ describe('POST /api/noo/:id/decide', () => {
         )
         channelDenganSapGroupCode = hasilChannel.insertId
 
+        // User fixture BARU (bukan mengubah user asli manapun) dengan
+        // sap_slpcode TERISI -- dipakai sebagai noo_submitted_by supaya
+        // tes gateway-error (di bawah) lolos KEDUA pengecekan mapping
+        // SAP dan benar-benar sampai ke jalankanSinkronKeSap.
+        const [hasilUser] = await c.query(
+            `INSERT INTO users (name, role, sap_slpcode, status) VALUES (?, 'MD', 'SLPE2E001', 'ACTIVE')`,
+            ['E2E DECIDE TEST SUBMITTER']
+        )
+        submitterDenganSlpcode = hasilUser.insertId
+
         await c.end()
     })
 
@@ -131,6 +142,10 @@ describe('POST /api/noo/:id/decide', () => {
 
         if (channelDenganSapGroupCode) {
             await c.query('DELETE FROM channels WHERE id = ?', [channelDenganSapGroupCode])
+        }
+
+        if (submitterDenganSlpcode) {
+            await c.query('DELETE FROM users WHERE id = ?', [submitterDenganSlpcode])
         }
 
         await c.end()
@@ -247,6 +262,62 @@ describe('POST /api/noo/:id/decide', () => {
         )
         assert.strictEqual(row.sap_sync_status, 'REJECTED')
         assert.strictEqual(row.noo_rejected_reason, 'pertama', 'decide kedua tidak boleh menimpa keputusan pertama')
+
+        await c.end()
+    })
+
+    // Review Focus #5: error gateway (jaringan/timeout) saat APPROVE tidak
+    // boleh membuat baris tersangkut di SYNCING -- harus resolve ke
+    // SYNC_FAILED. Dibuktikan SUNGGUHAN (bukan mock): worktree ini TIDAK
+    // punya SAP_GATEWAY_BASE_URL di .env, jadi sapGateway.service.js
+    // memanggil fetch(`${undefined}/v1/sap/business-partners`, ...) --
+    // string URL itu gagal di-parse SEBELUM request apa pun sungguh
+    // dikirim (dibuktikan terpisah: fetch('undefined/v1/...') melempar
+    // TypeError "Failed to parse URL" secara lokal, tanpa koneksi keluar
+    // sama sekali), lalu sapGateway.service.js membungkusnya jadi
+    // SapGatewayError -- PERSIS jalur "network/timeout gagal" yang mau
+    // diuji, tanpa pernah menyentuh gateway SAP yang sungguhan.
+    test('APPROVE gagal gateway (SAP_GATEWAY_BASE_URL tidak ter-set) -> SYNC_FAILED, TIDAK tersangkut di SYNCING', async () => {
+        assert.strictEqual(
+            process.env.SAP_GATEWAY_BASE_URL,
+            undefined,
+            'precondition tes ini: SAP_GATEWAY_BASE_URL harus TIDAK diset di worktree ini -- kalau sudah diset, tes ini akan memanggil gateway sungguhan dan tidak sah dijalankan begini'
+        )
+
+        const c = await db()
+        const id = await buatNooPending(c, {
+            channelId: channelDenganSapGroupCode,
+            submittedBy: submitterDenganSlpcode,
+        })
+        dibuat.push(id)
+
+        const res = await post(`/api/noo/${id}/decide`, { action: 'APPROVE' }, JAKARTA)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+        assert.strictEqual(res.body.sapSync.status, 'SYNC_FAILED', JSON.stringify(res.body))
+        assert.ok(res.body.sapSync.error, 'sapSync.error harus terisi pesan kegagalan gateway')
+
+        const [[row]] = await c.query(
+            'SELECT sap_sync_status, noo_sync_attempts FROM customers WHERE id = ?',
+            [id]
+        )
+        assert.strictEqual(
+            row.sap_sync_status,
+            'SYNC_FAILED',
+            'baris HARUS resolve ke SYNC_FAILED, bukan tersangkut di SYNCING'
+        )
+        assert.strictEqual(row.noo_sync_attempts, 1)
+
+        const [logs] = await c.query(
+            'SELECT sap_message FROM noo_sync_logs WHERE customer_id = ? ORDER BY id DESC LIMIT 1',
+            [id]
+        )
+        assert.strictEqual(logs.length, 1, 'kegagalan gateway (termasuk throw) tetap harus tercatat 1 baris NooSyncLog')
+        assert.match(
+            logs[0].sap_message || '',
+            /sapGateway gagal/i,
+            'sap_message harus merekam pesan SapGatewayError, bukan kosong'
+        )
 
         await c.end()
     })
