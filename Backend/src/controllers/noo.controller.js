@@ -1,7 +1,3 @@
-const { QueryTypes } = require('sequelize')
-
-const db = require('../config/database')
-
 const {
     sendError,
     sendServerError,
@@ -23,13 +19,12 @@ const {
 
 const {
     validateCreatePayload,
+    nextSequenceForYear,
+    findUserWithAreas,
 } = require('./customer.controller')
 
 const Customer =
     require('../models/customer.model')
-
-const User =
-    require('../models/user.model')
 
 const Area =
     require('../models/area.model')
@@ -51,45 +46,6 @@ const Class =
 // tiap controller punya konstanta percobaannya sendiri (lihat brief
 // Task 4, Global Constraints).
 const MAX_CODE_ATTEMPTS = 3
-
-/**
- * Sama persis dengan nextSequenceForYear di customer.controller.js:248 --
- * nomor urut tertinggi untuk tahun tertentu, satu deret global.
- */
-const nextSequenceForYear = async (year) => {
-
-    const yy = String(year).padStart(2, '0')
-
-    const rows = await db.query(
-        `SELECT MAX(CAST(RIGHT(SUBSTRING_INDEX(code, '-', -1), 4) AS UNSIGNED)) AS maxSeq
-           FROM customers
-          WHERE SUBSTRING_INDEX(code, '-', -1) LIKE :pattern`,
-        {
-            replacements: { pattern: `${yy}%` },
-            type: QueryTypes.SELECT,
-        }
-    )
-
-    return Number(rows[0]?.maxSeq || 0) + 1
-
-}
-
-/**
- * Sama persis dengan findUserWithAreas di customer.controller.js:469 --
- * tidak diekspor dari sana (privat), jadi dicopy di sini. Bentuk yang
- * dibutuhkan assertAreaChannelAccess.
- */
-const findUserWithAreas = (id) =>
-    User.findByPk(id, {
-        include: [
-            {
-                model: Area,
-                as: 'AssignedAreas',
-                attributes: ['id'],
-                through: { attributes: [] },
-            },
-        ],
-    })
 
 exports.create =
 async (req, res) => {

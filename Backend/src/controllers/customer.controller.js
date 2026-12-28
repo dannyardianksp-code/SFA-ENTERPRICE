@@ -1224,6 +1224,8 @@ exports.validateUpdatePayload = validateUpdatePayload
 exports.validateLocationPayload = validateLocationPayload
 exports.LOCKED_FIELDS = LOCKED_FIELDS
 exports.MAX_LOCATION_ACCURACY_METERS = MAX_LOCATION_ACCURACY_METERS
+exports.nextSequenceForYear = nextSequenceForYear
+exports.findUserWithAreas = findUserWithAreas
 
 
 // ======================
