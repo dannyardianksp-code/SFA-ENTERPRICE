@@ -11,6 +11,7 @@ const {
     assertAreaChannelAccess,
     resolveSubordinateUserIds,
     ownerWhere,
+    assertWithinSubtree,
 } = require('../utils/access.util')
 
 const {
@@ -348,12 +349,10 @@ async (req, res) => {
 
         const ids = await resolveSubordinateUserIds(req.user)
 
-        if (!(ids === null || ids.includes(customer.noo_submitted_by))) {
-            return sendError(
-                res,
-                403,
-                'New Outlet Order ini di luar jangkauan Anda.'
-            )
+        const gerbang = assertWithinSubtree(ids, customer.noo_submitted_by)
+
+        if (gerbang) {
+            return sendError(res, gerbang.status, gerbang.message)
         }
 
         res.json(customer)
