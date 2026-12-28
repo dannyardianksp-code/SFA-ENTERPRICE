@@ -26,6 +26,7 @@
 - Migration file baru lanjut nomor: `034`, `035`, `036`, `037` (file terakhir sekarang `033-add-index-visit-plan-id-to-visits.sql`). Tidak ada runner migration -- WAJIB diterapkan manual ke DB development SEBELUM lanjut task yang butuh kolom itu, dan ke DB produksi terpisah nanti (di luar plan ini).
 - `.env.example` dapat 2 baris baru: `SAP_GATEWAY_BASE_URL=` dan `SAP_GATEWAY_API_KEY=` (KOSONG -- jangan pernah menaruh API key asli di file yang di-commit).
 - Panggilan gateway sungguhan (approve yang benar-benar sukses sinkron ke SAP) TIDAK dites otomatis di e2e -- lihat Task 6 dan "What's left to the builder" di spec: butuh 1 verifikasi manual pakai toggle dry-run gateway sebelum fitur ini dipakai produksi.
+- **Badan test yang di dokumen ini cuma berisi komentar (misal `test('...', async () => { // assert status 201... })`) adalah ARAHAN, bukan kode final** -- setiap badan test yang dikirim implementer WAJIB berisi `assert.*` sungguhan yang menegakkan persis apa yang disebut komentarnya. Test dengan badan kosong/cuma komentar (tidak menegaskan apa pun) adalah cacat, bukan langkah yang selesai.
 
 ## Review Focus
 
@@ -145,7 +146,7 @@ Jalankan isi keempat file di atas (urut 034 -> 037) lewat MySQL client ke databa
 
 - [ ] **Step 6: Tambah field baru di `src/models/customer.model.js`**
 
-Tambahkan ke objek atribut `Customer.define(...)` yang sudah ada (sejajar field existing, SEBELUM `tableName`): `card_code: DataTypes.STRING, sap_group_code: DataTypes.INTEGER, sap_sync_status: DataTypes.ENUM('NOT_SYNCED','PENDING_APPROVAL','REJECTED','SYNCING','SYNC_FAILED','DRY_RUN','SYNCED'), noo_submitted_by: DataTypes.INTEGER, noo_submitted_at: DataTypes.DATE, noo_decided_by: DataTypes.INTEGER, noo_decided_at: DataTypes.DATE, noo_rejected_reason: DataTypes.TEXT, noo_sync_attempts: DataTypes.INTEGER`.
+Tambahkan ke objek atribut `db.define('Customer', {...})` yang sudah ada (sejajar field existing, SEBELUM objek opsi kedua `{tableName: 'customers', timestamps: false}`): `card_code: DataTypes.STRING, sap_group_code: DataTypes.INTEGER, sap_sync_status: DataTypes.ENUM('NOT_SYNCED','PENDING_APPROVAL','REJECTED','SYNCING','SYNC_FAILED','DRY_RUN','SYNCED'), noo_submitted_by: DataTypes.INTEGER, noo_submitted_at: DataTypes.DATE, noo_decided_by: DataTypes.INTEGER, noo_decided_at: DataTypes.DATE, noo_rejected_reason: DataTypes.TEXT, noo_sync_attempts: DataTypes.INTEGER`.
 
 - [ ] **Step 7: Tambah `sap_group_code: DataTypes.INTEGER` di `src/models/channel.model.js`**
 
