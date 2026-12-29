@@ -113,6 +113,17 @@ describe('PUT /api/channels/:id', () => {
         }
     })
 
+    test('list_num null / string kosong -> dikosongkan; "12345" -> diterima sebagai angka, tanpa daftar resmi', async () => {
+        for (const [kirimNilai, harapan] of [['12345', 12345], ['', null], [999999, 999999], [null, null]]) {
+            const res = await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, { list_num: kirimNilai })
+            assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+            assert.strictEqual(res.body.list_num, harapan)
+        }
+
+        // Dikembalikan ke kosong supaya tidak mengubah data asli channel.
+        await kirim('PUT', `/api/channels/${channelId}`, ADMIN_ID, { list_num: null })
+    })
+
     test('role bukan USER_MANAGER_ROLES -> 403', async () => {
         // USER_ID berperan MD (bukan ADMINISTRATOR), jadi gerbang
         // USER_MANAGER_ROLES harus menolaknya sebelum menyentuh data.

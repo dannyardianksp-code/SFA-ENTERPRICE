@@ -187,13 +187,27 @@ router.put(
                 return sendError(res, 404, 'Area tidak ditemukan.')
             }
 
-            const { code, name, checkin_radius_meters, timezone, channel_id } = req.body
+            const { code, name, checkin_radius_meters, timezone, channel_id, rayon, wilayah } = req.body
 
             const perubahan = {}
 
             if (code !== undefined) perubahan.code = code
             if (name !== undefined) perubahan.name = name
             if (channel_id !== undefined) perubahan.channel_id = channel_id || null
+
+            if (rayon !== undefined) {
+                perubahan.rayon =
+                    rayon === null || String(rayon).trim() === ''
+                        ? null
+                        : String(rayon).trim()
+            }
+
+            if (wilayah !== undefined) {
+                perubahan.wilayah =
+                    wilayah === null || String(wilayah).trim() === ''
+                        ? null
+                        : String(wilayah).trim()
+            }
 
             if (timezone !== undefined) {
 

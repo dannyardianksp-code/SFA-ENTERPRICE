@@ -115,7 +115,7 @@ router.put(
                 return sendError(res, 404, 'Channel tidak ditemukan.')
             }
 
-            const { code, name, sap_group_code } = req.body
+            const { code, name, sap_group_code, list_num } = req.body
 
             const perubahan = {}
 
@@ -143,6 +143,31 @@ router.put(
                 }
 
                 perubahan.sap_group_code = kosong ? null : cocok
+
+            }
+
+            if (list_num !== undefined) {
+
+                const kosong =
+                    list_num === null ||
+                    String(list_num).trim() === ''
+
+                // Beda dari sap_group_code -- list_num TIDAK punya daftar
+                // resmi (ListNum pricelist SAP bebas), jadi cuma divalidasi
+                // sebagai bilangan bulat, bukan dicocokkan ke allow-list.
+                const angka = ['string', 'number'].includes(typeof list_num)
+                    ? Number(String(list_num).trim())
+                    : NaN
+
+                if (!kosong && !Number.isInteger(angka)) {
+                    return sendError(
+                        res,
+                        400,
+                        'list_num harus berupa bilangan bulat, atau kosong.'
+                    )
+                }
+
+                perubahan.list_num = kosong ? null : angka
 
             }
 
