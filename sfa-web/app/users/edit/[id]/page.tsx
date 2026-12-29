@@ -42,6 +42,9 @@ export default function EditUserPage() {
     const [allUsers, setAllUsers] =
         useState<any[]>([])
 
+    const [slpcodes, setSlpcodes] =
+        useState<any[]>([])
+
     // Filter tampilan doang -- TIDAK mengubah form.area_ids yang sudah
     // tercentang, cuma nyembunyiin baris yang tidak cocok pencarian
     // dari grid checkbox (daftar area bisa panjang).
@@ -63,7 +66,9 @@ export default function EditUserPage() {
 
             supervisor_id: '',
 
-            can_access_web: true
+            can_access_web: true,
+
+            sap_slpcode: ''
 
         })
 
@@ -129,7 +134,10 @@ export default function EditUserPage() {
                     data.supervisor_id || '',
 
                 can_access_web:
-                    !!data.can_access_web
+                    !!data.can_access_web,
+
+                sap_slpcode:
+                    data.sap_slpcode || ''
 
             })
 
@@ -234,6 +242,38 @@ export default function EditUserPage() {
                 Array.isArray(spvData)
 
                     ? spvData
+
+                    : []
+
+            )
+
+            // SAP SLPCODE
+            const slpRes =
+                await fetch(
+
+                    `${API_BASE_URL}/sap-slpcodes`,
+
+                    {
+
+                        headers: {
+
+                            Authorization:
+                                `Bearer ${token}`
+
+                        }
+
+                    }
+
+                )
+
+            const slpData =
+                await slpRes.json()
+
+            setSlpcodes(
+
+                Array.isArray(slpData)
+
+                    ? slpData
 
                     : []
 
@@ -527,6 +567,29 @@ export default function EditUserPage() {
                                     </option>
                                 ))}
                             </select>
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-slate-500">SAP SlpCode</label>
+                            <select
+                                name="sap_slpcode"
+                                value={form.sap_slpcode}
+                                onChange={handleChange}
+                                className="w-full mt-2 border rounded-xl p-3"
+                            >
+                                <option value="">Belum diisi</option>
+                                {[...slpcodes]
+                                    .sort((a: any, b: any) => Number(a.code) - Number(b.code))
+                                    .map((s: any) => (
+                                        <option key={s.id} value={s.code}>
+                                            {s.code} - {s.name}{s.branch ? ` (${s.branch})` : ''}
+                                        </option>
+                                    ))}
+                            </select>
+                            <p className="text-xs text-slate-400 mt-1">
+                                Dipakai sebagai U_IDU_CC_SALESMAN saat NOO yang diajukan user
+                                ini disinkron ke SAP. Kelola daftar kode di menu SAP SlpCode.
+                            </p>
                         </div>
 
                     </div>
