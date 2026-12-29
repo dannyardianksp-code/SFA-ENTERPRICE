@@ -253,6 +253,16 @@ const validateNooExpansionFields = (body = {}) => {
         errors.push('Nomor NPWP, nama NPWP, dan alamat NPWP wajib diisi untuk status PKP.')
     }
 
+    // Final review #2: NIK/NPWP yang bertentangan dengan pkp_status DIBUANG
+    // di sini (bukan error) -- NON_PKP tidak boleh menyimpan/mengirim NPWP
+    // ke SAP sama sekali walau sisa form-nya terlanjur mengirim nilai lama,
+    // dan sebaliknya PKP tidak boleh menyimpan NIK. Cuma satu yang berlaku
+    // sesuai pkp_status, persis intent truth table brief Task 3.
+    const nikFinal = pkpStatus === 'PKP' ? null : nik
+    const npwpNumberFinal = pkpStatus === 'NON_PKP' ? null : npwpNumber
+    const npwpNamaFinal = pkpStatus === 'NON_PKP' ? null : npwpNama
+    const npwpAlamatFinal = pkpStatus === 'NON_PKP' ? null : npwpAlamat
+
     return {
         errors,
         values: {
@@ -263,10 +273,10 @@ const validateNooExpansionFields = (body = {}) => {
             kecamatan,
             kabupaten,
             pkpStatus,
-            nik,
-            npwpNumber,
-            npwpNama,
-            npwpAlamat,
+            nik: nikFinal,
+            npwpNumber: npwpNumberFinal,
+            npwpNama: npwpNamaFinal,
+            npwpAlamat: npwpAlamatFinal,
         },
     }
 
@@ -563,7 +573,11 @@ async (req, res) => {
 
         }
 
-        const data = await Customer.findAll({
+        // Final review #5: endpoint NOO sendiri BOLEH lihat nik/npwp_*/
+        // credit_line/debt_line (gerbang akses di atas sudah membatasi
+        // submitter/subtree) -- defaultScope Customer MEMBUANG kolom ini
+        // di endpoint lain, jadi di sini diambil balik eksplisit.
+        const data = await Customer.scope('withNooSensitiveFields').findAll({
             where,
             include: NOO_RELATIONS,
             order: [['noo_submitted_at', 'DESC']],
@@ -602,7 +616,8 @@ async (req, res) => {
             )
         }
 
-        const customer = await Customer.findByPk(req.params.id, { include: NOO_RELATIONS })
+        // Final review #5: lihat komentar yang sama di exports.getAll.
+        const customer = await Customer.scope('withNooSensitiveFields').findByPk(req.params.id, { include: NOO_RELATIONS })
 
         // NOT_SYNCED bukan baris NOO (lihat Global Constraints Task 5) --
         // diperlakukan sebagai tidak ditemukan, bukan baris NOO biasa.
@@ -744,11 +759,23 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
         phone: customer.phone,
         shipTo: alamat,
         billTo: alamat,
-        GroupNum: paymentTerms?.group_num ?? null,
-        ListNum: channel.list_num ?? null,
-        CreditLine: customer.credit_line,
-        DebtLine: customer.debt_line,
+        // Final review (ground truth dari openapi.json gateway SAP sungguhan,
+        // lihat percakapan 2026-12-29): body top-level gateway ini camelCase,
+        // BUKAN PascalCase -- ListNum/CreditLine/DebtLine lama SALAH nama
+        // field. GroupNum/payment-terms TIDAK ADA field-nya sama sekali di
+        // schema gateway ini (bukan salah nama, gateway-nya memang belum
+        // mendukung) -- payment_terms.group_num sengaja TIDAK dikirim ke
+        // SAP sampai gateway punya field untuk itu (lihat resolveSapRefs).
+        priceList: channel.list_num ?? null,
+        // DECIMAL dibaca balik sebagai string oleh mysql2/Sequelize (mis.
+        // setelah retry re-fetch baris dari DB) -- Number(...) sama pola
+        // dengan payroll.controller.js:113.
+        creditLimit: Number(customer.credit_line),
+        commitmentLimit: Number(customer.debt_line),
         arAccount: arAccountForBranch(customer.branch),
+        // npwp: field top-level gateway buat FederalTaxID -- BUKAN udf.LicTradNum
+        // (nama itu tidak ada di whitelist udf gateway ini sama sekali).
+        npwp: customer.npwp_number ?? null,
         udf: {
             U_IDU_CC_CHANNEL: channel.code,
             U_IDU_CC_GRPCUST: customerGroup.code,
@@ -761,7 +788,6 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
             U_Kabupaten: customer.kabupaten,
             U_PKP: customer.pkp_status,
             U_IDU_NIK: customer.nik,
-            LicTradNum: customer.npwp_number,
             U_IDU_NamaNPWP: customer.npwp_nama,
             U_IDU_AlmtNPWP: customer.npwp_alamat,
             U_IDU_JenisCustomer: jenisCustomerForPkp(customer.pkp_status),
@@ -1454,7 +1480,11 @@ const tulisHasilSinkron = (customerId, channel, hasilSinkron) =>
 
     db.transaction(withShortLockWait(async (t) => {
 
-        const row = await Customer.findByPk(customerId, {
+        // Final review #5: `row` ini yang dibalas ke klien lewat
+        // bentukResponseSinkron (data: row) -- endpoint decide/retry-sync
+        // sendiri berhak lihat nik/npwp_*/credit_line/debt_line, sama
+        // seperti exports.getAll/getById.
+        const row = await Customer.scope('withNooSensitiveFields').findByPk(customerId, {
             transaction: t,
             lock: t.LOCK.UPDATE,
         })
@@ -1496,6 +1526,10 @@ const tulisHasilSinkron = (customerId, channel, hasilSinkron) =>
  */
 const resolveSapRefs = async (customer, t) => {
 
+    // paymentTerms.group_num TIDAK dikirim ke SAP (buildBusinessPartnerPayload
+    // tidak lagi punya GroupNum) -- openapi.json gateway sungguhan tidak
+    // punya field payment-terms sama sekali, jadi disimpan di sini sekadar
+    // data admin, nunggu gateway-nya mendukung.
     const [channel, area, customerGroup, submitter, paymentTerms] = await Promise.all([
         Channel.findByPk(customer.channel_id, { transaction: t }),
         Area.findByPk(customer.area_id, { transaction: t }),
@@ -1768,7 +1802,11 @@ async (req, res) => {
 
             hasilTx1 = await db.transaction(withShortLockWait(async (t) => {
 
-                const customer = await Customer.findByPk(id, {
+                // Final review #5: nik/npwp_*/credit_line/debt_line dibaca
+                // di sini untuk membentuk payload SAP (buildBusinessPartnerPayload
+                // lewat payloadCustomer) -- defaultScope Customer membuang
+                // kolom ini, jadi diambil balik eksplisit.
+                const customer = await Customer.scope('withNooSensitiveFields').findByPk(id, {
                     transaction: t,
                     lock: t.LOCK.UPDATE,
                 })
@@ -1887,7 +1925,11 @@ async (req, res) => {
 
             hasilTx1 = await db.transaction(withShortLockWait(async (t) => {
 
-                const customer = await Customer.findByPk(id, {
+                // Final review #5: nik/npwp_*/credit_line/debt_line dibaca
+                // di sini untuk membentuk payload SAP (buildBusinessPartnerPayload
+                // lewat payloadCustomer) -- defaultScope Customer membuang
+                // kolom ini, jadi diambil balik eksplisit.
+                const customer = await Customer.scope('withNooSensitiveFields').findByPk(id, {
                     transaction: t,
                     lock: t.LOCK.UPDATE,
                 })

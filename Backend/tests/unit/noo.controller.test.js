@@ -108,6 +108,12 @@ describe('buildBusinessPartnerPayload', () => {
   // Task 5, Step 7: shape lengkap -- customer berisi SEMUA field baru
   // (branch/sub_group/tax identity/credit/debt), refs berisi
   // paymentTerms + channel.list_num + area.rayon/wilayah.
+  //
+  // Final review: field top-level dikoreksi ke nama PERSIS skema
+  // openapi.json gateway SAP sungguhan (camelCase, bukan PascalCase) --
+  // priceList/creditLimit/commitmentLimit/npwp, TANPA GroupNum (gateway
+  // ini tidak punya field payment-terms sama sekali) dan TANPA
+  // udf.LicTradNum (bukan key yang di-whitelist gateway ini).
   test('customer & refs lengkap -> semua key SAP BusinessPartner baru terisi persis', () => {
     const payload = buildBusinessPartnerPayload(
       {
@@ -137,11 +143,12 @@ describe('buildBusinessPartnerPayload', () => {
       }
     )
 
-    assert.strictEqual(payload.GroupNum, 3)
-    assert.strictEqual(payload.ListNum, 7)
-    assert.strictEqual(payload.CreditLine, 5000000)
-    assert.strictEqual(payload.DebtLine, 1000000)
+    assert.strictEqual(payload.GroupNum, undefined, 'gateway ini tidak punya field payment-terms sama sekali')
+    assert.strictEqual(payload.priceList, 7)
+    assert.strictEqual(payload.creditLimit, 5000000)
+    assert.strictEqual(payload.commitmentLimit, 1000000)
     assert.strictEqual(payload.arAccount, '1130100-000-000')
+    assert.strictEqual(payload.npwp, '01.234.567.8-901.000')
 
     assert.strictEqual(payload.udf.U_Branch, 'JAKARTA')
     assert.strictEqual(payload.udf.U_Sub_Group1, 'Ritel', 'harus LABEL, bukan enum RITEL')
@@ -150,13 +157,41 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.U_Kabupaten, 'Kab A')
     assert.strictEqual(payload.udf.U_PKP, 'PKP')
     assert.strictEqual(payload.udf.U_IDU_NIK, '1234567890123456')
-    assert.strictEqual(payload.udf.LicTradNum, '01.234.567.8-901.000')
+    assert.strictEqual(payload.udf.LicTradNum, undefined, 'bukan key whitelist udf gateway ini')
     assert.strictEqual(payload.udf.U_IDU_NamaNPWP, 'PT CONTOH')
     assert.strictEqual(payload.udf.U_IDU_AlmtNPWP, 'JL CONTOH NO 1')
     assert.strictEqual(payload.udf.U_IDU_JenisCustomer, 'Badan Usaha')
     assert.strictEqual(payload.udf.U_IDU_IDTKU, '01.234.567.8-901.000000000')
     assert.strictEqual(payload.udf.U_Rayon, 'R1')
     assert.strictEqual(payload.udf.U_Wilayah, 'W1')
+  })
+
+  // Final review #3: DECIMAL (credit_line/debt_line) dibaca balik sebagai
+  // STRING oleh mysql2/Sequelize setelah retry re-fetch baris dari DB --
+  // creditLimit/commitmentLimit harus tetap JS number, bukan string, atau
+  // gateway yang validasi tipe bisa menolaknya.
+  test('credit_line/debt_line berupa string (shape hasil retry re-fetch DB) -> creditLimit/commitmentLimit tetap number', () => {
+    const payload = buildBusinessPartnerPayload(
+      {
+        card_code: 'ABCJKT001',
+        name: 'TOKO A',
+        address: 'JL A',
+        phone: '0812',
+        credit_line: '5000000.00',
+        debt_line: '1000000.00',
+      },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+
+    assert.strictEqual(payload.creditLimit, 5000000)
+    assert.strictEqual(payload.commitmentLimit, 1000000)
+    assert.strictEqual(typeof payload.creditLimit, 'number')
+    assert.strictEqual(typeof payload.commitmentLimit, 'number')
   })
 })
 
@@ -278,6 +313,45 @@ describe('validateNooExpansionFields', () => {
       })
     )
     assert.ok(errors.length > 0)
+  })
+
+  // Final review #2: pkp_status=NON_PKP dengan npwp leftover -> npwp_* HARUS
+  // dibuang jadi null di values (bukan error) -- NON_PKP tidak boleh
+  // menyimpan/mengirim NPWP ke SAP walau raw body-nya terlanjur mengirim.
+  test('pkp_status=NON_PKP dengan npwp_* leftover di body -> values.npwp* null', () => {
+    const { errors, values } = validateNooExpansionFields(
+      payloadValid({
+        pkp_status: 'NON_PKP',
+        nik: '1234567890123456',
+        npwp_number: '01.234.567.8-901.000',
+        npwp_nama: 'PT CONTOH',
+        npwp_alamat: 'JL CONTOH NO 1',
+      })
+    )
+    assert.deepStrictEqual(errors, [])
+    assert.strictEqual(values.npwpNumber, null)
+    assert.strictEqual(values.npwpNama, null)
+    assert.strictEqual(values.npwpAlamat, null)
+    assert.strictEqual(values.nik, '1234567890123456', 'nik milik NON_PKP tetap diteruskan')
+  })
+
+  // Final review #2: pkp_status=PKP dengan nik leftover -> nik HARUS dibuang
+  // jadi null di values (bukan error) -- PKP tidak boleh menyimpan NIK.
+  test('pkp_status=PKP dengan nik leftover di body -> values.nik null', () => {
+    const { errors, values } = validateNooExpansionFields(
+      payloadValid({
+        pkp_status: 'PKP',
+        nik: '1234567890123456',
+        npwp_number: '01.234.567.8-901.000',
+        npwp_nama: 'PT CONTOH',
+        npwp_alamat: 'JL CONTOH NO 1',
+      })
+    )
+    assert.deepStrictEqual(errors, [])
+    assert.strictEqual(values.nik, null)
+    assert.strictEqual(values.npwpNumber, '01.234.567.8-901.000', 'npwp milik PKP tetap diteruskan')
+    assert.strictEqual(values.npwpNama, 'PT CONTOH')
+    assert.strictEqual(values.npwpAlamat, 'JL CONTOH NO 1')
   })
 
 })
@@ -1295,6 +1369,39 @@ describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () 
     await getById(req, res)
 
     assert.strictEqual(res.body.noo_photo_url, 'https://gateway.test/signed/abc123')
+  })
+
+  // Final review #5: GET /noo & GET /noo/:id harus mengambil balik
+  // nik/npwp_*/credit_line/debt_line lewat scope bernama -- endpoint LAIN
+  // (customer.controller.js, visit.controller.js, dst) TIDAK memanggil
+  // .scope() sama sekali, jadi defaultScope Customer yang membuang kolom
+  // itu buat mereka otomatis berlaku.
+  test('GET /noo memanggil Customer.scope("withNooSensitiveFields") sebelum findAll', async (t) => {
+    const namaScope = []
+    t.mock.method(Customer, 'scope', (nama) => { namaScope.push(nama); return Customer })
+    t.mock.method(Customer, 'findAll', async () => [customerBaris()])
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+
+    const req = { user: { id: 1, role: 'MD' }, query: {} }
+    const res = buatRes()
+
+    await getAll(req, res)
+
+    assert.deepStrictEqual(namaScope, ['withNooSensitiveFields'])
+  })
+
+  test('GET /noo/:id memanggil Customer.scope("withNooSensitiveFields") sebelum findByPk', async (t) => {
+    const namaScope = []
+    t.mock.method(Customer, 'scope', (nama) => { namaScope.push(nama); return Customer })
+    t.mock.method(Customer, 'findByPk', async () => customerBaris())
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.deepStrictEqual(namaScope, ['withNooSensitiveFields'])
   })
 
 })

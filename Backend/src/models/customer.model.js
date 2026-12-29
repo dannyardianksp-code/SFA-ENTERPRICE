@@ -67,7 +67,29 @@ const Customer = db.define('Customer', {
     updated_by: DataTypes.INTEGER
 }, {
     tableName: 'customers',
-    timestamps: false
+    timestamps: false,
+
+    // Final review #5: nik/npwp_*/credit_line/debt_line DIBUANG dari query
+    // default -- endpoint LAIN (customer.controller.js, visit.controller.js,
+    // visitActivity.controller.js, dst) punya aturan akses yang LEBIH LUAS
+    // dari gerbang submitter/subtree NOO sendiri, jadi tanpa ini siapa pun
+    // yang bisa lihat satu customer lewat endpoint itu ikut bisa baca
+    // NIK/NPWP-nya, menembus gerbang akses NOO. Endpoint NOO sendiri
+    // (noo.controller.js exports.getAll/getById, dan baris yang dipakai
+    // untuk membentuk payload SAP) secara eksplisit memakai
+    // `.scope('withNooSensitiveFields')` untuk mengambilnya balik.
+    defaultScope: {
+        attributes: {
+            exclude: ['nik', 'npwp_number', 'npwp_nama', 'npwp_alamat', 'credit_line', 'debt_line'],
+        },
+    },
+    scopes: {
+        // Sequelize TIDAK menggabung defaultScope dengan scope bernama --
+        // memanggil .scope(name) MENGGANTI defaultScope sepenuhnya, jadi
+        // scope kosong ini sudah cukup buat mendapatkan semua kolom
+        // kembali (tidak ada exclude yang diterapkan).
+        withNooSensitiveFields: {},
+    },
 })
 
 module.exports = Customer
