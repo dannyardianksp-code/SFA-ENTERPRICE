@@ -15,6 +15,11 @@ const USER_ID = Number(process.env.TEST_USER_ID || 1)
 // bukan sekadar token dengan klaim role berbeda.
 const SUPERVISOR_USER_ID = Number(process.env.TEST_SUPERVISOR_USER_ID || 3)
 
+// Hanya dipakai di sini untuk membuat/menghapus fixture payment_terms
+// lewat POST/DELETE /api/payment-terms (ADMINISTRATOR), sama pola dengan
+// ADMIN_ID di tests/e2e/payment-terms.test.js.
+const ADMIN_USER_ID = Number(process.env.TEST_ADMIN_ID || 2)
+
 const authHeader = (userId = USER_ID) => ({
     Authorization: 'Bearer ' + jwt.sign(
         { id: userId },
@@ -75,6 +80,7 @@ describe('POST /api/noo', () => {
 
     const dibuat = []
     let opts
+    let paymentTermId
 
     const payloadValid = (patch = {}) => ({
         name: 'NOO CLAUDE ' + Date.now() + Math.random().toString(36).slice(2, 7),
@@ -84,6 +90,18 @@ describe('POST /api/noo', () => {
         latitude: '-6.125722840252188',
         longitude: '106.78554763944275',
         location_accuracy: 12,
+        // Field NOO expansion (brief Task 3) -- semua wajib sejak
+        // validateNooExpansionFields. pkp_status NON_PKP dipilih sebagai
+        // default fixture supaya cukup mengisi nik, tidak perlu ketiga
+        // field npwp sekaligus.
+        branch: 'JAKARTA',
+        sub_group: 'RITEL',
+        payment_term_id: paymentTermId,
+        kelurahan: 'Kelurahan Tes',
+        kecamatan: 'Kecamatan Tes',
+        kabupaten: 'Kabupaten Tes',
+        pkp_status: 'NON_PKP',
+        nik: '1234567890123456',
         ...patch,
     })
 
@@ -94,13 +112,23 @@ describe('POST /api/noo', () => {
         assert.ok(opts.areas.length > 0, 'tidak ada area — tes tidak bisa jalan')
         assert.ok(opts.channels.length > 0, 'tidak ada channel')
         assert.ok(opts.customerGroups.length > 0, 'tidak ada customer group')
+
+        // payment_term_id sekarang wajib di POST /api/noo (brief Task 3) --
+        // dibuat sendiri lewat POST /api/payment-terms (ADMINISTRATOR),
+        // sama pola dengan tests/e2e/payment-terms.test.js, bukan
+        // menyentuh baris payment_terms yang sudah ada.
+        const pt = await post('/api/payment-terms', {
+            code: 'TESPTNOO' + Date.now().toString(36),
+            name: 'Tes Payment Term NOO Create',
+        }, { userId: ADMIN_USER_ID })
+
+        assert.strictEqual(pt.status, 200, JSON.stringify(pt.body))
+        paymentTermId = pt.body.id
     })
 
     // Tidak ada endpoint DELETE customer -- penghapusan dilakukan
     // langsung lewat mysql2, sama pola dengan tests/e2e/customer-create.test.js.
     after(async () => {
-        if (dibuat.length === 0) return
-
         const mysql = require('mysql2/promise')
         const c = await mysql.createConnection({
             host: process.env.DB_HOST,
@@ -108,10 +136,22 @@ describe('POST /api/noo', () => {
             password: process.env.DB_PASS,
             database: process.env.DB_NAME,
         })
-        await c.query('DELETE FROM customers WHERE id IN (?)', [dibuat])
-        await c.end()
 
-        console.log(`  (bersih-bersih: ${dibuat.length} NOO tes dihapus)`)
+        if (dibuat.length > 0) {
+            await c.query('DELETE FROM customers WHERE id IN (?)', [dibuat])
+            console.log(`  (bersih-bersih: ${dibuat.length} NOO tes dihapus)`)
+        }
+
+        // Dihapus SETELAH customers -- customers.payment_term_id punya FK
+        // constraint ke payment_terms(id) (lihat migrations/039 dan
+        // delete-guard di src/routes/paymentTerms.routes.js), jadi baris
+        // ini tidak boleh dihapus duluan selagi masih dirujuk baris NOO
+        // fixture di atas.
+        if (paymentTermId) {
+            await c.query('DELETE FROM payment_terms WHERE id = ?', [paymentTermId])
+        }
+
+        await c.end()
     })
 
     test('role FIELD_ROLES (MD) submit NOO -> 201, PENDING_APPROVAL, card_code kebentuk', async () => {
