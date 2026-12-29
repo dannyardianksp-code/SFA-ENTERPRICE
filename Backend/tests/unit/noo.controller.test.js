@@ -1378,13 +1378,21 @@ describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (
 
 describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () => {
 
-  const customerBaris = (patch = {}) => ({
-    id: 1,
-    noo_submitted_by: 1,
-    sap_sync_status: 'PENDING_APPROVAL',
-    noo_photo_url: 'gw-id-abc123',
-    ...patch,
-  })
+  const customerBaris = (patch = {}) => {
+    const baris = {
+      id: 1,
+      noo_submitted_by: 1,
+      sap_sync_status: 'PENDING_APPROVAL',
+      noo_photo_url: 'gw-id-abc123',
+      ...patch,
+    }
+    // exports.getById memanggil customer.toJSON() (pola yang sama dengan
+    // customer.controller.js) supaya field tambahan (sap_sync_message) bisa
+    // disisipkan lewat spread tanpa bergantung pada setter atribut model --
+    // fixture plain object di sini butuh method yang sama persis.
+    baris.toJSON = () => ({ ...baris })
+    return baris
+  }
 
   test('GET /noo -- noo_photo_url gateway id di-resolve jadi signed URL', async (t) => {
     const baris = [customerBaris(), customerBaris({ id: 2, noo_photo_url: null })]
@@ -1498,6 +1506,55 @@ describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () 
     assert.strictEqual(typeof res.body.credit_line, 'number')
     assert.strictEqual(res.body.debt_line, 250000.5)
     assert.strictEqual(typeof res.body.debt_line, 'number')
+  })
+
+  // Web NOO decide page: pesan kegagalan sinkron SAP sudah tercatat di
+  // noo_sync_logs (catatSyncLog) tapi tidak pernah diekspos lewat API --
+  // baris SYNC_FAILED harus menyertakan sap_sync_message dari attempt
+  // TERAKHIR supaya web/mobile bisa menampilkan alasan gagalnya tanpa
+  // harus mengandalkan respons transient dari decide/retry-sync.
+  test('GET /noo/:id -- baris SYNC_FAILED menyertakan sap_sync_message dari NooSyncLog attempt terakhir', async (t) => {
+    t.mock.method(Customer, 'findByPk', async () => customerBaris({ sap_sync_status: 'SYNC_FAILED' }))
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+    t.mock.method(NooSyncLog, 'findOne', async (opts) => {
+      assert.strictEqual(opts.where.customer_id, 1)
+      return { sap_message: 'Gateway SAP timeout setelah 30 detik.' }
+    })
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.strictEqual(res.body.sap_sync_message, 'Gateway SAP timeout setelah 30 detik.')
+  })
+
+  test('GET /noo/:id -- baris bukan SYNC_FAILED tidak query NooSyncLog, sap_sync_message null', async (t) => {
+    t.mock.method(Customer, 'findByPk', async () => customerBaris({ sap_sync_status: 'DRY_RUN' }))
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+    t.mock.method(NooSyncLog, 'findOne', async () => {
+      assert.fail('tidak boleh query NooSyncLog untuk status selain SYNC_FAILED')
+    })
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.strictEqual(res.body.sap_sync_message, null)
+  })
+
+  test('GET /noo/:id -- SYNC_FAILED tapi tidak ada log sama sekali, sap_sync_message null (bukan error)', async (t) => {
+    t.mock.method(Customer, 'findByPk', async () => customerBaris({ sap_sync_status: 'SYNC_FAILED' }))
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+    t.mock.method(NooSyncLog, 'findOne', async () => null)
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.strictEqual(res.body.sap_sync_message, null)
   })
 
 })

@@ -662,7 +662,26 @@ async (req, res) => {
         customer.credit_line = Number(customer.credit_line)
         customer.debt_line = Number(customer.debt_line)
 
-        res.json(customer)
+        // catatSyncLog sudah menulis alasan gagal (sap_message) tiap
+        // attempt ke noo_sync_logs, tapi selama ini cuma dipakai internal
+        // (bacaRiwayatSync) -- tidak pernah diekspos ke klien. Web/mobile
+        // menampilkan "gagal" tanpa alasan sama sekali. Hanya SYNC_FAILED
+        // yang punya pesan berguna (DRY_RUN bukan kegagalan, tidak ada
+        // hasil.error buat dicatat -- lihat jalankanSinkronKeSap).
+        let sap_sync_message = null
+
+        if (customer.sap_sync_status === 'SYNC_FAILED') {
+
+            const logTerakhir = await NooSyncLog.findOne({
+                where: { customer_id: customer.id },
+                order: [['attempt_number', 'DESC'], ['id', 'DESC']],
+            })
+
+            sap_sync_message = logTerakhir?.sap_message ?? null
+
+        }
+
+        res.json({ ...customer.toJSON(), sap_sync_message })
 
     } catch (err) {
 
