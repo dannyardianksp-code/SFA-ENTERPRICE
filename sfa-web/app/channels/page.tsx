@@ -9,7 +9,7 @@ export default function ChannelsPage() {
     const [search, setSearch] = useState('')
     const [role, setRole] = useState('')
 
-    const [form, setForm] = useState({ code: '', name: '' })
+    const [form, setForm] = useState({ code: '', name: '', list_num: '' })
     const [editId, setEditId] = useState<number | null>(null)
     const [saving, setSaving] = useState(false)
 
@@ -54,12 +54,16 @@ export default function ChannelsPage() {
 
     const handleEdit = (c: any) => {
         setEditId(c.id)
-        setForm({ code: c.code || '', name: c.name || '' })
+        setForm({
+            code: c.code || '',
+            name: c.name || '',
+            list_num: c.list_num != null ? String(c.list_num) : ''
+        })
     }
 
     const handleCancelEdit = () => {
         setEditId(null)
-        setForm({ code: '', name: '' })
+        setForm({ code: '', name: '', list_num: '' })
     }
 
     const handleDelete = async (c: any) => {
@@ -124,7 +128,7 @@ export default function ChannelsPage() {
 
         alert(editId ? 'Channel berhasil diupdate' : 'Channel berhasil ditambahkan')
 
-        setForm({ code: '', name: '' })
+        setForm({ code: '', name: '', list_num: '' })
         setEditId(null)
 
         fetchChannels()
@@ -153,7 +157,7 @@ export default function ChannelsPage() {
                         {editId ? '✏️ Edit Channel' : '➕ Tambah Channel Baru'}
                     </h2>
 
-                    <form onSubmit={handleSubmit} className="grid md:grid-cols-3 gap-4 items-end">
+                    <form onSubmit={handleSubmit} className="grid md:grid-cols-4 gap-4 items-end">
 
                         <div>
                             <label className="text-sm text-slate-500">Code</label>
@@ -172,6 +176,17 @@ export default function ChannelsPage() {
                                 onChange={(e) => setForm({ ...form, name: e.target.value })}
                                 className="w-full mt-2 border rounded-xl p-3"
                                 required
+                            />
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-slate-500">Pricelist (ListNum)</label>
+                            <input
+                                type="text"
+                                inputMode="numeric"
+                                value={form.list_num}
+                                onChange={(e) => setForm({ ...form, list_num: e.target.value })}
+                                className="w-full mt-2 border rounded-xl p-3"
                             />
                         </div>
 
@@ -225,6 +240,7 @@ export default function ChannelsPage() {
 
                             <th className="p-4 text-sm font-semibold text-slate-500">Code</th>
                             <th className="p-4 text-sm font-semibold text-slate-500">Name</th>
+                            <th className="p-4 text-sm font-semibold text-slate-500">Pricelist (ListNum)</th>
                             {isAdmin && (
                                 <th className="p-4 text-sm font-semibold text-slate-500">Aksi</th>
                             )}
@@ -245,6 +261,8 @@ export default function ChannelsPage() {
                                 <td className="p-4 text-slate-600">{c.code}</td>
 
                                 <td className="p-4 font-semibold text-slate-900">{c.name}</td>
+
+                                <td className="p-4 text-slate-600">{c.list_num ?? '-'}</td>
 
                                 {isAdmin && (
                                     <td className="p-4 flex gap-2">

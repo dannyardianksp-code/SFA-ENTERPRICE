@@ -25,7 +25,7 @@ export default function AreasPage() {
     const [role, setRole] = useState('')
     const [channelFilter, setChannelFilter] = useState('ALL')
 
-    const [form, setForm] = useState({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '' })
+    const [form, setForm] = useState({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '', rayon: '', wilayah: '' })
     const [editId, setEditId] = useState<number | null>(null)
     const [saving, setSaving] = useState(false)
 
@@ -92,13 +92,15 @@ export default function AreasPage() {
             checkin_radius_meters:
                 a.checkin_radius_meters != null ? String(a.checkin_radius_meters) : '',
             timezone: a.timezone || 'Asia/Jakarta',
-            channel_id: a.channel_id ? String(a.channel_id) : ''
+            channel_id: a.channel_id ? String(a.channel_id) : '',
+            rayon: a.rayon || '',
+            wilayah: a.wilayah || ''
         })
     }
 
     const handleCancelEdit = () => {
         setEditId(null)
-        setForm({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '' })
+        setForm({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '', rayon: '', wilayah: '' })
     }
 
     const handleDelete = async (a: any) => {
@@ -153,7 +155,9 @@ export default function AreasPage() {
                 name: form.name,
                 checkin_radius_meters: form.checkin_radius_meters || null,
                 timezone: form.timezone,
-                channel_id: form.channel_id || null
+                channel_id: form.channel_id || null,
+                rayon: form.rayon,
+                wilayah: form.wilayah
             })
 
         })
@@ -169,7 +173,7 @@ export default function AreasPage() {
 
         alert(editId ? 'Area berhasil diupdate' : 'Area berhasil ditambahkan')
 
-        setForm({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '' })
+        setForm({ code: '', name: '', checkin_radius_meters: '', timezone: 'Asia/Jakarta', channel_id: '', rayon: '', wilayah: '' })
         setEditId(null)
 
         fetchAreas()
@@ -197,7 +201,7 @@ export default function AreasPage() {
                         {editId ? '✏️ Edit Area' : '➕ Tambah Area Baru'}
                     </h2>
 
-                    <form onSubmit={handleSubmit} className="grid md:grid-cols-6 gap-4 items-end">
+                    <form onSubmit={handleSubmit} className="grid md:grid-cols-8 gap-4 items-end">
 
                         <div>
                             <label className="text-sm text-slate-500">Code</label>
@@ -266,6 +270,24 @@ export default function AreasPage() {
                             </select>
                         </div>
 
+                        <div>
+                            <label className="text-sm text-slate-500">Rayon</label>
+                            <input
+                                value={form.rayon}
+                                onChange={(e) => setForm({ ...form, rayon: e.target.value })}
+                                className="w-full mt-2 border rounded-xl p-3"
+                            />
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-slate-500">Wilayah</label>
+                            <input
+                                value={form.wilayah}
+                                onChange={(e) => setForm({ ...form, wilayah: e.target.value })}
+                                className="w-full mt-2 border rounded-xl p-3"
+                            />
+                        </div>
+
                         <div className="flex gap-3">
 
                             <button
@@ -330,6 +352,8 @@ export default function AreasPage() {
                             <th className="p-4 text-sm font-semibold text-slate-500">Radius Check-in (meter)</th>
                             <th className="p-4 text-sm font-semibold text-slate-500">Zona Waktu</th>
                             <th className="p-4 text-sm font-semibold text-slate-500">Channel</th>
+                            <th className="p-4 text-sm font-semibold text-slate-500">Rayon</th>
+                            <th className="p-4 text-sm font-semibold text-slate-500">Wilayah</th>
                             {isAdmin && (
                                 <th className="p-4 text-sm font-semibold text-slate-500">Aksi</th>
                             )}
@@ -370,6 +394,10 @@ export default function AreasPage() {
                                             {channelName(a.channel_id)}
                                         </span>
                                     </td>
+
+                                    <td className="p-4 text-slate-600">{a.rayon || '-'}</td>
+
+                                    <td className="p-4 text-slate-600">{a.wilayah || '-'}</td>
 
                                     {isAdmin && (
                                         <td className="p-4 flex gap-2">
