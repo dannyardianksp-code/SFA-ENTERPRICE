@@ -585,6 +585,15 @@ async (req, res) => {
 
         await resolveNooPhotos(data)
 
+        // Sequelize DECIMAL (mysql2) balik sebagai string dari DB -- sama
+        // persis isu yang sudah dibenerin di buildBusinessPartnerPayload
+        // (final review #3), dipaksa number di sini juga supaya konsumen
+        // (mobile/web) tidak menerima "500000.00" sebagai string.
+        data.forEach((c) => {
+            c.credit_line = Number(c.credit_line)
+            c.debt_line = Number(c.debt_line)
+        })
+
         res.json(data)
 
     } catch (err) {
@@ -648,6 +657,10 @@ async (req, res) => {
         }
 
         await resolveNooPhotos([customer])
+
+        // Lihat komentar yang sama di exports.getAll.
+        customer.credit_line = Number(customer.credit_line)
+        customer.debt_line = Number(customer.debt_line)
 
         res.json(customer)
 
@@ -1507,6 +1520,10 @@ const tulisHasilSinkron = (customerId, channel, hasilSinkron) =>
         }
 
         await row.update(update, { transaction: t })
+
+        // Lihat komentar yang sama di exports.getAll.
+        row.credit_line = Number(row.credit_line)
+        row.debt_line = Number(row.debt_line)
 
         return { data: row }
 

@@ -1314,6 +1314,66 @@ describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (
     assert.strictEqual(customerRow.debt_line, 1000000)
   })
 
+  // Mobile Task 1 menemukan ini: tulisHasilSinkron (transaksi KEDUA) me-
+  // re-fetch baris customer dari DB sebelum membalasnya ke klien lewat
+  // bentukResponseSinkron -- sebuah DECIMAL yang baru dibaca ulang dari
+  // MySQL balik sebagai STRING, bukan number. baseCustomerRow() di atas
+  // TIDAK membuktikan ini (findByPk selalu balas objek JS yang SAMA, yang
+  // sudah dimutasi jadi number oleh .update() transaksi pertama) -- di
+  // sini di-mock supaya re-fetch kedua genuinely mengembalikan objek baru
+  // dengan credit_line/debt_line bertipe string, meniru baris DECIMAL asli.
+  test('respons decide (data.credit_line/debt_line) tetap number walau re-fetch kedua balas string DECIMAL', async (t) => {
+    const customerRow = baseCustomerRow()
+
+    let findByPkCall = 0
+    t.mock.method(db, 'transaction', async (fn) => fn(fakeT()))
+    t.mock.method(Customer, 'findByPk', async () => {
+      findByPkCall += 1
+      if (findByPkCall === 1) return customerRow
+      // Re-fetch kedua (di dalam tulisHasilSinkron) -- objek BARU, meniru
+      // baris segar dari DB: credit_line/debt_line string DECIMAL mentah.
+      const rowKedua = {
+        ...customerRow,
+        credit_line: '5000000.00',
+        debt_line: '1000000.00',
+      }
+      rowKedua.update = async (patch) => { Object.assign(rowKedua, patch) }
+      return rowKedua
+    })
+    t.mock.method(Channel, 'findByPk', async () => ({ code: 'GT', sap_group_code: 102 }))
+    t.mock.method(Area, 'findByPk', async () => ({ code: 'JKT' }))
+    t.mock.method(CustomerGroup, 'findByPk', async () => ({ code: 'REG' }))
+    t.mock.method(User, 'findByPk', async () => ({ sap_slpcode: 'S001' }))
+    t.mock.method(PaymentTerms, 'findByPk', async () => ({ group_num: 1 }))
+    t.mock.method(NooSyncLog, 'findAll', async () => [])
+    t.mock.method(NooSyncLog, 'create', async (data) => data)
+    t.mock.method(db, 'query', async () => [{ maxSuffix: 0 }])
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404 })
+      }
+      throw new Error('ECONNREFUSED')
+    })
+
+    const res = buatRes()
+
+    await decide(
+      {
+        params: { id: 1 },
+        user: { id: 99, role: 'ADMINISTRATOR' },
+        body: { action: 'APPROVE', credit_line: 5000000, debt_line: 1000000 },
+      },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(res.body.data.credit_line, 5000000)
+    assert.strictEqual(typeof res.body.data.credit_line, 'number')
+    assert.strictEqual(res.body.data.debt_line, 1000000)
+    assert.strictEqual(typeof res.body.data.debt_line, 'number')
+  })
+
 })
 
 describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () => {
@@ -1402,6 +1462,42 @@ describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () 
     await getById(req, res)
 
     assert.deepStrictEqual(namaScope, ['withNooSensitiveFields'])
+  })
+
+  // Mobile Task 1 menemukan ini: Sequelize DECIMAL (mysql2) balik sebagai
+  // STRING dari DB, bukan number -- sama persis isu yang sudah dibenerin di
+  // buildBusinessPartnerPayload (final review #3), tapi belum dibenerin di
+  // respons GET /noo & GET /noo/:id yang dikonsumsi mobile.
+  test('GET /noo -- credit_line/debt_line dipaksa jadi number, bukan string DECIMAL mentah', async (t) => {
+    const baris = [customerBaris({ credit_line: '500000.00', debt_line: '250000.50' })]
+
+    t.mock.method(Customer, 'findAll', async () => baris)
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+
+    const req = { user: { id: 1, role: 'MD' }, query: {} }
+    const res = buatRes()
+
+    await getAll(req, res)
+
+    assert.strictEqual(res.body[0].credit_line, 500000)
+    assert.strictEqual(typeof res.body[0].credit_line, 'number')
+    assert.strictEqual(res.body[0].debt_line, 250000.5)
+    assert.strictEqual(typeof res.body[0].debt_line, 'number')
+  })
+
+  test('GET /noo/:id -- credit_line/debt_line dipaksa jadi number, bukan string DECIMAL mentah', async (t) => {
+    t.mock.method(Customer, 'findByPk', async () => customerBaris({ credit_line: '500000.00', debt_line: '250000.50' }))
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map())
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.strictEqual(res.body.credit_line, 500000)
+    assert.strictEqual(typeof res.body.credit_line, 'number')
+    assert.strictEqual(res.body.debt_line, 250000.5)
+    assert.strictEqual(typeof res.body.debt_line, 'number')
   })
 
 })
