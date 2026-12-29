@@ -90,6 +90,18 @@ const {
     SapGatewayError,
 } = require('../services/sapGateway.service')
 
+const fileGateway = require('../services/fileGateway.service')
+const { storePhoto, deleteStoredPhoto } = require('../utils/photoUpload.util')
+const { collectGatewayIds, applyResolvedLink } = require('../utils/photoValue.util')
+
+// Sama pola dengan resolveProductPhotos di product.controller.js -- satu
+// field foto per baris, bukan dua seperti attendance (clock_in/clock_out).
+async function resolveNooPhotos(rows) {
+    const ids = collectGatewayIds(rows.map(r => r.noo_photo_url))
+    const linkMap = await fileGateway.resolveLinks(ids)
+    for (const r of rows) r.noo_photo_url = applyResolvedLink(r.noo_photo_url, linkMap)
+}
+
 // Sama pola dengan CUSTOMER_RELATIONS di customer.controller.js --
 // attributes dibatasi sengaja supaya hash password User tidak pernah
 // ikut terkirim (lihat tests/README.md, bug yang pernah nyata terjadi).
@@ -262,6 +274,8 @@ const validateNooExpansionFields = (body = {}) => {
 exports.create =
 async (req, res) => {
 
+    let fotoBaru
+
     try {
 
         if (!FIELD_ROLES.includes(req.user.role)) {
@@ -279,6 +293,12 @@ async (req, res) => {
 
         if (errors.length > 0) {
             return sendError(res, 400, errors[0])
+        }
+
+        // Sama pola dengan attendance clock-in: foto wajib, dicek SEBELUM
+        // kerja berat (lookup user/area/channel/dst) -- lihat brief Task 4.
+        if (!req.file) {
+            return sendError(res, 400, 'Foto wajib diisi untuk mengajukan New Outlet Order.')
         }
 
         const user = await findUserWithAreas(req.user.id)
@@ -345,6 +365,10 @@ async (req, res) => {
             )
         }
 
+        // Disimpan SEKALI, sebelum loop retry kode -- req.file-nya sama di
+        // tiap percobaan, cuma code/card_code kandidat yang berubah.
+        fotoBaru = await storePhoto(req.file.buffer, req.file.originalname, req.file.mimetype, 'noo')
+
         const year = new Date().getFullYear() % 100
 
         let created = null
@@ -410,6 +434,7 @@ async (req, res) => {
                     npwp_number: nooFields.values.npwpNumber,
                     npwp_nama: nooFields.values.npwpNama,
                     npwp_alamat: nooFields.values.npwpAlamat,
+                    noo_photo_url: fotoBaru,
                 })
 
                 break
@@ -456,6 +481,10 @@ async (req, res) => {
 
             console.error('[CREATE NOO] gagal kode unik', lastError)
 
+            // Foto sudah kepalang tersimpan tapi barisnya batal tercipta --
+            // jangan jadi sampah permanen (sama pola dengan attendance/product).
+            if (fotoBaru) await deleteStoredPhoto(fotoBaru)
+
             return sendError(
                 res,
                 500,
@@ -464,9 +493,15 @@ async (req, res) => {
 
         }
 
+        // Baris sudah tersimpan dan merujuk foto ini -- kegagalan apa pun
+        // sesudah titik ini TIDAK boleh menghapusnya lewat catch.
+        fotoBaru = undefined
+
         res.status(201).json(created)
 
     } catch (err) {
+
+        if (fotoBaru) await deleteStoredPhoto(fotoBaru)
 
         return sendServerError(res, err, 'CREATE NOO')
 
@@ -533,6 +568,8 @@ async (req, res) => {
             order: [['noo_submitted_at', 'DESC']],
         })
 
+        await resolveNooPhotos(data)
+
         res.json(data)
 
     } catch (err) {
@@ -593,6 +630,8 @@ async (req, res) => {
             }
 
         }
+
+        await resolveNooPhotos([customer])
 
         res.json(customer)
 

@@ -64,6 +64,36 @@ const post = async (path, payload, { userId = USER_ID, withAuth = true } = {}) =
     return { status: res.status, body }
 }
 
+// POST /api/noo sekarang WAJIB multipart/form-data dengan field `photo`
+// (brief Task 4) -- sama pola kirim foto dengan tests/e2e/attendance.test.js
+// (kirimDenganFoto). `post()` di atas (JSON) dipertahankan untuk endpoint
+// lain (mis. /api/payment-terms di before() di bawah) yang tidak berubah.
+const postNoo = async (payload, { userId = USER_ID, withAuth = true, sertakanFoto = true } = {}) => {
+    const form = new FormData()
+
+    for (const [key, value] of Object.entries(payload)) {
+        if (value !== undefined && value !== null) form.append(key, String(value))
+    }
+
+    if (sertakanFoto) {
+        const buffer = Buffer.from([0xff, 0xd8, 0xff, 0xd9]) // JPEG minimal
+        form.append('photo', new Blob([buffer], { type: 'image/jpeg' }), 'noo-tes.jpg')
+    }
+
+    const headers = {}
+    if (withAuth) Object.assign(headers, authHeader(userId))
+
+    const res = await fetch(BASE + '/api/noo', {
+        method: 'POST',
+        headers,
+        body: form,
+    })
+    const text = await res.text()
+    let body
+    try { body = JSON.parse(text) } catch { body = text }
+    return { status: res.status, body }
+}
+
 before(async () => {
     try {
         const res = await fetch(BASE + '/')
@@ -154,8 +184,8 @@ describe('POST /api/noo', () => {
         await c.end()
     })
 
-    test('role FIELD_ROLES (MD) submit NOO -> 201, PENDING_APPROVAL, card_code kebentuk', async () => {
-        const res = await post('/api/noo', payloadValid(), { userId: USER_ID })
+    test('role FIELD_ROLES (MD) submit NOO -> 201, PENDING_APPROVAL, card_code kebentuk, noo_photo_url tersimpan', async () => {
+        const res = await postNoo(payloadValid(), { userId: USER_ID })
         if (res.body?.id) dibuat.push(res.body.id)
 
         assert.strictEqual(res.status, 201, JSON.stringify(res.body))
@@ -166,10 +196,22 @@ describe('POST /api/noo', () => {
             /^[A-Z0-9]+\d{3}$/,
             `card_code tidak sesuai pola: ${res.body.card_code}`
         )
+        assert.ok(res.body.noo_photo_url, 'noo_photo_url seharusnya terisi')
+    })
+
+    // Task 4 (brief): foto sekarang WAJIB -- tanpa field `photo` di
+    // multipart, ditolak 400 SEBELUM baris customers tercipta sama sekali.
+    test('tanpa foto -> 400, tidak ada baris customers tercipta', async () => {
+        const res = await postNoo(payloadValid(), { userId: USER_ID, sertakanFoto: false })
+        if (res.body?.id) dibuat.push(res.body.id)
+
+        assert.strictEqual(res.status, 400, JSON.stringify(res.body))
+        assert.match(res.body.message, /[Ff]oto/)
+        assert.ok(!res.body.id, 'tidak boleh ada baris customers tercipta tanpa foto')
     })
 
     test('role bukan FIELD_ROLES (SUPERVISOR) -> 403', async () => {
-        const res = await post('/api/noo', payloadValid(), { userId: SUPERVISOR_USER_ID })
+        const res = await postNoo(payloadValid(), { userId: SUPERVISOR_USER_ID })
         if (res.body?.id) dibuat.push(res.body.id)
 
         assert.strictEqual(res.status, 403, JSON.stringify(res.body))
@@ -195,7 +237,7 @@ describe('POST /api/noo', () => {
 
         if (rows.length === 0) return
 
-        const res = await post('/api/noo', payloadValid({
+        const res = await postNoo(payloadValid({
             channel_id: rows[0].id,
         }), { userId: USER_ID })
         if (res.body?.id) dibuat.push(res.body.id)
@@ -207,9 +249,9 @@ describe('POST /api/noo', () => {
     test('2 NOO nama toko identik + area sama -> card_code kedua beda (bump urutan)', async () => {
         const payload = payloadValid()
 
-        const res1 = await post('/api/noo', payload, { userId: USER_ID })
+        const res1 = await postNoo(payload, { userId: USER_ID })
         if (res1.body?.id) dibuat.push(res1.body.id)
-        const res2 = await post('/api/noo', payload, { userId: USER_ID })
+        const res2 = await postNoo(payload, { userId: USER_ID })
         if (res2.body?.id) dibuat.push(res2.body.id)
 
         assert.strictEqual(res1.status, 201, JSON.stringify(res1.body))
@@ -264,7 +306,7 @@ describe('POST /api/noo', () => {
         })()
 
         for (const suffix of ['004', '005']) {
-            const res = await post('/api/noo', payloadValid({ name: 'TOKO ZQX CLAUDE' }), { userId: USER_ID })
+            const res = await postNoo(payloadValid({ name: 'TOKO ZQX CLAUDE' }), { userId: USER_ID })
             if (res.body?.id) dibuat.push(res.body.id)
 
             assert.strictEqual(res.status, 201, JSON.stringify(res.body))
@@ -441,6 +483,30 @@ describe('GET /api/noo/:id', () => {
 
         assert.strictEqual(res.status, 200, JSON.stringify(res.body))
         assert.strictEqual(res.body.id, idMilikSaya)
+    })
+
+    // Task 4 (brief): noo_photo_url di-resolve lewat fileGateway.resolveLinks
+    // -- di lingkungan tes ini FILE_GATEWAY_* tidak dikonfigurasi, jadi nilai
+    // path lokal lama ('/uploads/...') diklasifikasikan 'legacy_local' (lihat
+    // photoValue.util.js) dan dikembalikan APA ADANYA, bukan dicoba resolve ke
+    // gateway -- cukup buat membuktikan resolveNooPhotos tidak menghapus/
+    // merusak nilainya, tanpa butuh gateway sungguhan.
+    test('GET /api/noo/:id -- noo_photo_url ikut terbalas (lolos resolveNooPhotos tanpa error)', async () => {
+        const c = await db()
+        const [hasil] = await c.query(
+            `INSERT INTO customers (name, sap_sync_status, noo_submitted_by, noo_submitted_at, noo_photo_url)
+             VALUES (?, 'PENDING_APPROVAL', ?, NOW(), ?)`,
+            ['NOO CLAUDE GETBYID FOTO ' + Date.now(), USER_ID, '/uploads/noo-fixture-fake.jpg']
+        )
+        await c.end()
+
+        const idDenganFoto = hasil.insertId
+        dibuat.push(idDenganFoto)
+
+        const res = await get(`/api/noo/${idDenganFoto}`, true, USER_ID)
+
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body))
+        assert.strictEqual(res.body.noo_photo_url, '/uploads/noo-fixture-fake.jpg')
     })
 
     test('GET /api/noo/:id menyertakan nama Area/Channel/CustomerGroup/pengaju, bukan cuma id', async () => {

@@ -1,6 +1,9 @@
 const { test, describe, beforeEach, afterEach, mock } = require('node:test')
 const assert = require('node:assert')
 const {
+  create,
+  getAll,
+  getById,
   buildBusinessPartnerPayload,
   buildIdempotencyKey,
   validateNooExpansionFields,
@@ -12,6 +15,15 @@ const Customer = require('../../src/models/customer.model')
 const NooSyncLog = require('../../src/models/nooSyncLog.model')
 const db = require('../../src/config/database')
 const { generateCandidateCardCode } = require('../../src/utils/sapCardCode.util')
+const fileGateway = require('../../src/services/fileGateway.service')
+
+/** Response Express palsu -- cukup untuk membaca status/body yang dibalas controller. */
+const buatRes = () => {
+  const res = {}
+  res.status = (code) => { res.statusCode = code; return res }
+  res.json = (body) => { res.body = body; res.statusCode ??= 200; return res }
+  return res
+}
 
 describe('buildIdempotencyKey', () => {
   test('format persis noo-{id}-attempt-{n}', () => {
@@ -881,6 +893,124 @@ describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSink
     await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
 
     assert.deepStrictEqual(tersimpan.response_body, { dryRun: true, payload: { cardCode: 'ABCJKT001' } })
+  })
+
+})
+
+// Task 4 (brief): foto toko sekarang wajib di POST /api/noo, dan
+// noo_photo_url di-resolve jadi signed URL di GET /noo & GET /noo/:id --
+// sama pola dengan clock_in_photo_url/clock_out_photo_url di
+// attendance.controller.js. exports.create ditolak SEBELUM menyentuh
+// DB sama sekali kalau req.file kosong (payload lain sudah lengkap &
+// sah), jadi bisa diuji DB-free di sini -- tidak ada tandingannya buat
+// resolveNooPhotos selain lewat exports.getAll/exports.getById
+// langsung (fungsinya tidak diekspor test-only), jadi Customer.findAll/
+// findByPk dan fileGateway.resolveLinks dimock di sini.
+describe('POST /api/noo -- foto wajib (unit, DB-free)', () => {
+
+  const bodyLengkapSah = (patch = {}) => ({
+    name: 'TOKO A',
+    customer_group_id: 1,
+    area_id: 1,
+    channel_id: 1,
+    latitude: '-6.2',
+    longitude: '106.8',
+    location_accuracy: 10,
+    branch: 'JAKARTA',
+    sub_group: 'RITEL',
+    payment_term_id: 1,
+    kelurahan: 'Kel A',
+    kecamatan: 'Kec A',
+    kabupaten: 'Kab A',
+    pkp_status: 'NON_PKP',
+    nik: '1234567890123456',
+    ...patch,
+  })
+
+  test('role FIELD_ROLES, payload lengkap & sah, TANPA req.file -> 400, pesan menyebut foto', async () => {
+    const req = { body: bodyLengkapSah(), user: { id: 1, role: 'MD' }, file: undefined }
+    const res = buatRes()
+
+    await create(req, res)
+
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
+    assert.match(res.body.message, /[Ff]oto/)
+  })
+
+  test('payload tidak lengkap (branch kosong) DAN tanpa foto -> error validasi payload duluan, bukan error foto', async () => {
+    const req = { body: bodyLengkapSah({ branch: undefined }), user: { id: 1, role: 'MD' }, file: undefined }
+    const res = buatRes()
+
+    await create(req, res)
+
+    assert.strictEqual(res.statusCode, 400)
+    assert.match(res.body.message, /[Bb]ranch/)
+  })
+
+  test('role bukan FIELD_ROLES -> 403 duluan, bukan ditolak karena foto', async () => {
+    const req = { body: bodyLengkapSah(), user: { id: 1, role: 'SUPERVISOR' }, file: undefined }
+    const res = buatRes()
+
+    await create(req, res)
+
+    assert.strictEqual(res.statusCode, 403)
+  })
+
+})
+
+describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () => {
+
+  const customerBaris = (patch = {}) => ({
+    id: 1,
+    noo_submitted_by: 1,
+    sap_sync_status: 'PENDING_APPROVAL',
+    noo_photo_url: 'gw-id-abc123',
+    ...patch,
+  })
+
+  test('GET /noo -- noo_photo_url gateway id di-resolve jadi signed URL', async (t) => {
+    const baris = [customerBaris(), customerBaris({ id: 2, noo_photo_url: null })]
+
+    t.mock.method(Customer, 'findAll', async () => baris)
+    t.mock.method(fileGateway, 'resolveLinks', async (ids) => {
+      assert.deepStrictEqual(ids, ['gw-id-abc123'])
+      return new Map([['gw-id-abc123', 'https://gateway.test/signed/abc123']])
+    })
+
+    const req = { user: { id: 1, role: 'MD' }, query: {} }
+    const res = buatRes()
+
+    await getAll(req, res)
+
+    assert.strictEqual(res.body[0].noo_photo_url, 'https://gateway.test/signed/abc123')
+    assert.strictEqual(res.body[1].noo_photo_url, null, 'baris tanpa foto tetap null, bukan dipaksa resolve')
+  })
+
+  test('GET /noo -- id gateway yang tidak ketemu di gateway (resolveLinks balas null) -> noo_photo_url null, bukan error', async (t) => {
+    t.mock.method(Customer, 'findAll', async () => [customerBaris()])
+    t.mock.method(fileGateway, 'resolveLinks', async () => new Map([['gw-id-abc123', null]]))
+
+    const req = { user: { id: 1, role: 'MD' }, query: {} }
+    const res = buatRes()
+
+    await getAll(req, res)
+
+    assert.strictEqual(res.body[0].noo_photo_url, null)
+  })
+
+  test('GET /noo/:id -- noo_photo_url di-resolve jadi signed URL buat pengaju sendiri', async (t) => {
+    t.mock.method(Customer, 'findByPk', async () => customerBaris())
+    t.mock.method(fileGateway, 'resolveLinks', async (ids) => {
+      assert.deepStrictEqual(ids, ['gw-id-abc123'])
+      return new Map([['gw-id-abc123', 'https://gateway.test/signed/abc123']])
+    })
+
+    const req = { user: { id: 1, role: 'MD' }, params: { id: '1' } }
+    const res = buatRes()
+
+    await getById(req, res)
+
+    assert.strictEqual(res.body.noo_photo_url, 'https://gateway.test/signed/abc123')
   })
 
 })
