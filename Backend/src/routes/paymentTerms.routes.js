@@ -147,10 +147,10 @@ router.put(
 )
 
 // DELETE -- ADMINISTRATOR saja. Ditolak (400) kalau payment term ini
-// masih dipakai Customer -- customers.payment_term_id TIDAK punya FK
-// constraint di database, jadi tanpa pengecekan manual ini penghapusan
-// akan "berhasil" tapi meninggalkan baris Customer yang menunjuk ke
-// payment_term_id yang sudah tidak ada.
+// masih dipakai Customer -- customers.payment_term_id PUNYA FK constraint
+// ke payment_terms(id) (lihat migrations/039), jadi tanpa pengecekan
+// manual ini penghapusan akan ditolak MySQL dengan error 500 mentah.
+// Guard ini dicek lebih dulu supaya responsnya 400 yang jelas.
 router.delete(
 
     '/:id',
