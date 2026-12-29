@@ -1082,40 +1082,53 @@ describe('POST /noo/:id/decide -- validasi credit_line/debt_line (unit, DB-free)
     body: { action: 'APPROVE', ...patch },
   })
 
-  test('credit_line negatif -> 400', async () => {
+  // Spy (bukan cuma mock DIAM) di db.transaction -- membuktikan "zero side
+  // effects" sebagai ASERSI, bukan cuma argumen di komentar: kalau validasi
+  // ini suatu saat pindah ke SETELAH db.transaction dibuka (mis. tergeser
+  // ke tepat sebelum customer.update()), spy ini akan mencatat >=1
+  // panggilan dan tes GAGAL, walau HTTP responsenya kebetulan masih 400.
+  test('credit_line negatif -> 400, db.transaction TIDAK PERNAH dipanggil', async (t) => {
+    const txSpy = t.mock.method(db, 'transaction', async () => {})
     const res = buatRes()
 
     await decide(reqApprove({ credit_line: -1 }), res)
 
     assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
     assert.match(res.body.message, /credit_line/)
+    assert.strictEqual(txSpy.mock.calls.length, 0, 'validasi harus menolak SEBELUM transaksi dibuka')
   })
 
-  test('debt_line negatif -> 400', async () => {
+  test('debt_line negatif -> 400, db.transaction TIDAK PERNAH dipanggil', async (t) => {
+    const txSpy = t.mock.method(db, 'transaction', async () => {})
     const res = buatRes()
 
     await decide(reqApprove({ debt_line: -1 }), res)
 
     assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
     assert.match(res.body.message, /debt_line/)
+    assert.strictEqual(txSpy.mock.calls.length, 0, 'validasi harus menolak SEBELUM transaksi dibuka')
   })
 
-  test('credit_line bukan angka -> 400', async () => {
+  test('credit_line bukan angka -> 400, db.transaction TIDAK PERNAH dipanggil', async (t) => {
+    const txSpy = t.mock.method(db, 'transaction', async () => {})
     const res = buatRes()
 
     await decide(reqApprove({ credit_line: 'abc' }), res)
 
     assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
     assert.match(res.body.message, /credit_line/)
+    assert.strictEqual(txSpy.mock.calls.length, 0, 'validasi harus menolak SEBELUM transaksi dibuka')
   })
 
-  test('debt_line bukan angka -> 400', async () => {
+  test('debt_line bukan angka -> 400, db.transaction TIDAK PERNAH dipanggil', async (t) => {
+    const txSpy = t.mock.method(db, 'transaction', async () => {})
     const res = buatRes()
 
     await decide(reqApprove({ debt_line: 'abc' }), res)
 
     assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
     assert.match(res.body.message, /debt_line/)
+    assert.strictEqual(txSpy.mock.calls.length, 0, 'validasi harus menolak SEBELUM transaksi dibuka')
   })
 
 })
