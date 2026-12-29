@@ -87,6 +87,7 @@ const {
 const {
     createBusinessPartner,
     getBusinessPartner,
+    updateBusinessPartnerAddresses,
     SapGatewayError,
 } = require('../services/sapGateway.service')
 
@@ -1092,6 +1093,50 @@ const kemungkinanMilikSendiri = (bp, bukti, payloadSekarang) => {
 }
 
 /**
+ * Best-effort: isi shipTo/billTo (street) SETELAH BusinessPartner
+ * berhasil dibuat/dikonfirmasi SYNCED -- ground truth gateway SAP
+ * sungguhan (2026-12-29): POST create menolak TOTAL shipTo/billTo,
+ * satu-satunya jalur gateway terima alamat adalah PATCH `addresses`
+ * (lihat updateBusinessPartnerAddresses).
+ *
+ * TIDAK PERNAH menggagalkan sinkron BP utama -- BP-nya sendiri SUDAH
+ * tersimpan di SAP (finalStatus sudah SYNCED) sebelum fungsi ini
+ * dipanggil, alamat cuma pelengkap. PATCH ini insert-once per tipe per
+ * BP (ground truth: percobaan kedua ke BP yang sama SELALU ditolak
+ * "already exists", ODBC -2035) -- kegagalan itu DIANGGAP SUKSES
+ * (alamatnya memang sudah ada dari attempt sebelumnya). Kegagalan lain
+ * (jaringan, validasi lain) cuma dicatat console.error supaya admin
+ * bisa tindak lanjut manual, tidak pernah throw.
+ *
+ * @param {string} cardCode
+ * @param {string|null} alamat customer.address
+ * @param {{clientUser?:string, clientRef?:string}} opts
+ */
+const aturAlamatBisnisPartner = async (cardCode, alamat, { clientUser, clientRef } = {}) => {
+
+    if (!alamat) return
+
+    try {
+
+        const hasil = await updateBusinessPartnerAddresses(cardCode, alamat, { clientUser, clientRef })
+
+        if (hasil.ok) return
+
+        const pesan = hasil.error?.sap?.message || hasil.error?.message || ''
+
+        if (hasil.status === 422 && /exists?/i.test(pesan)) return
+
+        console.error(`NOO SAP ADDRESS gagal (cardCode=${cardCode}):`, pesan)
+
+    } catch (err) {
+
+        console.error(`NOO SAP ADDRESS error (cardCode=${cardCode}):`, err.message)
+
+    }
+
+}
+
+/**
  * HEURISTIK COLLISION CARD_CODE -- BELUM DIVALIDASI lawan pesan error SAP
  * asli (lihat spec "What's left to the builder"). Asumsi sementara: 422
  * dengan pesan "exists"/"sudah ada"/"duplicate". Bentuk negatifnya ("Sales
@@ -1688,6 +1733,20 @@ const prosesSinkronDanRespon = async (res, customer, refs, attempt, aktor, label
     try {
 
         const hasilSinkron = await jalankanSinkronKeSap(customer, refs, attempt, aktor)
+
+        // Alamat (street) HANYA bisa diisi SETELAH BusinessPartner beneran
+        // SYNCED -- jalankanSinkronKeSap sendiri sengaja tidak menyentuh
+        // ini, dipanggil sekali di sini (titik bersama exports.decide dan
+        // exports.retrySync) supaya tidak dobel di jalankanSinkronKeSap's
+        // dua titik SYNCED (create langsung ATAUPUN OWN collision recovery).
+        if (hasilSinkron.finalStatus === 'SYNCED') {
+
+            await aturAlamatBisnisPartner(hasilSinkron.cardCode, customer.address, {
+                clientUser: String(aktor?.id ?? ''),
+                clientRef: `NOO-${customer.id}`,
+            })
+
+        }
 
         const hasilTx2 = await tulisHasilSinkron(customer.id, refs.channel, hasilSinkron)
 

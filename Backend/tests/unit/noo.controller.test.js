@@ -1467,6 +1467,173 @@ describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (
 
 })
 
+// Ground truth gateway SAP sungguhan (2026-12-29): POST create menolak
+// TOTAL shipTo/billTo -- satu-satunya jalur alamat (street) adalah PATCH
+// `addresses`, dipanggil SEKALI di prosesSinkronDanRespon (titik bersama
+// decide APPROVE dan retrySync) SETELAH jalankanSinkronKeSap balik
+// SYNCED, bukan di dalam jalankanSinkronKeSap sendiri -- lihat komentar
+// aturAlamatBisnisPartner.
+describe('prosesSinkronDanRespon -- PATCH alamat (addresses) setelah SYNCED (unit, full-mock, no real DB/gateway)', () => {
+
+  const fakeT = () => ({
+    LOCK: { UPDATE: 'UPDATE' },
+    finished: false,
+    sequelize: { query: async () => {} },
+  })
+
+  const baseCustomerRow = (patch = {}) => {
+    const row = {
+      id: 1,
+      name: 'TOKO A',
+      address: 'JL A',
+      phone: '0812',
+      card_code: 'ABCJKT001',
+      channel_id: 1,
+      area_id: 1,
+      customer_group_id: 1,
+      payment_term_id: 1,
+      noo_submitted_by: 7,
+      noo_sync_attempts: 0,
+      sap_sync_status: 'PENDING_APPROVAL',
+      credit_line: 0,
+      debt_line: 0,
+      ...patch,
+    }
+    row.update = async (p) => { Object.assign(row, p) }
+    return row
+  }
+
+  const pasangMocksDasar = (t, customerRow, fetchHandler) => {
+    t.mock.method(db, 'transaction', async (fn) => fn(fakeT()))
+    t.mock.method(Customer, 'findByPk', async () => customerRow)
+    t.mock.method(Channel, 'findByPk', async () => ({ code: 'GT', sap_group_code: 102 }))
+    t.mock.method(Area, 'findByPk', async () => ({ code: 'JKT' }))
+    t.mock.method(CustomerGroup, 'findByPk', async () => ({ code: 'REG' }))
+    t.mock.method(User, 'findByPk', async () => ({ sap_slpcode: 'S001' }))
+    t.mock.method(PaymentTerms, 'findByPk', async () => ({ group_num: 1 }))
+    t.mock.method(NooSyncLog, 'findAll', async () => [])
+    t.mock.method(NooSyncLog, 'create', async (data) => data)
+    t.mock.method(db, 'query', async () => [{ maxSuffix: 0 }])
+    t.mock.method(Customer, 'update', async () => [1])
+    t.mock.method(globalThis, 'fetch', fetchHandler)
+  }
+
+  test('BP baru berhasil dibuat (SYNCED) -> PATCH addresses dipanggil dengan cardCode+street yang benar', async (t) => {
+    const customerRow = baseCustomerRow()
+    let patchBody = null
+    let patchCalled = false
+
+    pasangMocksDasar(t, customerRow, async (url, opts) => {
+      if (opts.method === 'PATCH') {
+        patchCalled = true
+        patchBody = JSON.parse(opts.body)
+        return new Response('{}', { status: 200 })
+      }
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+
+    const res = buatRes()
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(res.body.sapSync.status, 'SYNCED')
+    assert.strictEqual(patchCalled, true, 'PATCH addresses harus dipanggil setelah SYNCED')
+    assert.deepStrictEqual(patchBody, {
+      addresses: [
+        { type: 'shipTo', name: 'ABCJKT001', street: 'JL A' },
+        { type: 'billTo', name: 'ABCJKT001', street: 'JL A' },
+      ],
+    })
+  })
+
+  test('PATCH addresses gagal "already exists" (ODBC -2035) -> tetap SYNCED, tidak dianggap gagal', async (t) => {
+    const customerRow = baseCustomerRow()
+
+    pasangMocksDasar(t, customerRow, async (url, opts) => {
+      if (opts.method === 'PATCH') {
+        return new Response(JSON.stringify({
+          code: 'SAP_BUSINESS_ERROR',
+          message: 'This entry already exists in the following tables (ODBC -2035)',
+        }), { status: 422 })
+      }
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+
+    const res = buatRes()
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(res.body.sapSync.status, 'SYNCED', '"already exists" di PATCH alamat TIDAK BOLEH menggagalkan sinkron BP utama')
+  })
+
+  test('PATCH addresses gagal karena alasan lain (bukan "already exists") -> tetap SYNCED (alamat cuma pelengkap, tidak menggagalkan BP utama)', async (t) => {
+    const customerRow = baseCustomerRow()
+
+    pasangMocksDasar(t, customerRow, async (url, opts) => {
+      if (opts.method === 'PATCH') {
+        return new Response(JSON.stringify({ code: 'VALIDATION', message: '"body.addresses[0].street" wajib diisi' }), { status: 400 })
+      }
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+
+    const res = buatRes()
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(res.body.sapSync.status, 'SYNCED')
+  })
+
+  test('customer.address kosong (null) -> PATCH addresses TIDAK dipanggil sama sekali', async (t) => {
+    const customerRow = baseCustomerRow({ address: null })
+    let patchCalled = false
+
+    pasangMocksDasar(t, customerRow, async (url, opts) => {
+      if (opts.method === 'PATCH') { patchCalled = true; return new Response('{}', { status: 200 }) }
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', name: 'TOKO A', groupCode: 102 }), { status: 201 })
+    })
+
+    const res = buatRes()
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(patchCalled, false, 'tidak ada alamat buat dikirim -- PATCH tidak boleh dipanggil')
+  })
+
+  test('gagal SYNC (SYNC_FAILED, mis. network error POST) -> PATCH addresses TIDAK dipanggil sama sekali', async (t) => {
+    const customerRow = baseCustomerRow()
+    let patchCalled = false
+
+    pasangMocksDasar(t, customerRow, async (url, opts) => {
+      if (opts.method === 'PATCH') { patchCalled = true; return new Response('{}', { status: 200 }) }
+      if (opts.method === 'GET') return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404 })
+      throw new Error('ECONNREFUSED')
+    })
+
+    const res = buatRes()
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(res.body.sapSync.status, 'SYNC_FAILED')
+    assert.strictEqual(patchCalled, false, 'BP sendiri gagal dibuat -- tidak ada cardCode buat dikirimi alamat')
+  })
+
+})
+
 describe('GET /noo & GET /noo/:id -- resolve noo_photo_url (unit, DB-free)', () => {
 
   const customerBaris = (patch = {}) => {

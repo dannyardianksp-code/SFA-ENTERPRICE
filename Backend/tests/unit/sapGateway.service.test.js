@@ -143,4 +143,70 @@ describe('sapGateway.service', () => {
       SapGatewayError
     )
   })
+
+  // Ground truth dari gateway SAP sungguhan (2026-12-29): POST create
+  // MENOLAK TOTAL key shipTo/billTo ("tidak diizinkan") -- satu-satunya
+  // jalur gateway menerima alamat (street) adalah PATCH dengan body
+  // `addresses: [{type, name, street}]`, type cuma boleh 'shipTo'/'billTo'.
+  test('updateBusinessPartnerAddresses: PATCH ke URL benar, body addresses shipTo+billTo, kirim header wajib', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    let urlDikirim, methodDikirim, headerDikirim, bodyDikirim
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      urlDikirim = url
+      methodDikirim = opts.method
+      headerDikirim = opts.headers
+      bodyDikirim = JSON.parse(opts.body)
+      return new Response(JSON.stringify({ cardCode: 'ABCJKT001', shipTo: [{ street: 'JL A' }] }), { status: 200 })
+    })
+    const { updateBusinessPartnerAddresses } = require('../../src/services/sapGateway.service')
+    const hasil = await updateBusinessPartnerAddresses('ABCJKT001', 'JL A', { clientUser: 'budi', clientRef: 'NOO-1' })
+    assert.strictEqual(urlDikirim, 'https://gw.test/v1/sap/business-partners/ABCJKT001')
+    assert.strictEqual(methodDikirim, 'PATCH')
+    assert.strictEqual(headerDikirim['X-Api-Key'], 'sgw_test')
+    assert.strictEqual(headerDikirim['X-Client-User'], 'budi')
+    assert.strictEqual(headerDikirim['X-Client-Ref'], 'NOO-1')
+    assert.deepStrictEqual(bodyDikirim, {
+      addresses: [
+        { type: 'shipTo', name: 'ABCJKT001', street: 'JL A' },
+        { type: 'billTo', name: 'ABCJKT001', street: 'JL A' },
+      ],
+    })
+    assert.strictEqual(hasil.ok, true)
+  })
+
+  test('updateBusinessPartnerAddresses: error bisnis (mis. 422 already exists) -> ok:false, error terisi, TIDAK throw', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    t.mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ code: 'SAP_BUSINESS_ERROR', message: 'This entry already exists in the following tables (ODBC -2035)', requestId: 'r3', sap: { code: -2035 } }), { status: 422 }))
+    const { updateBusinessPartnerAddresses } = require('../../src/services/sapGateway.service')
+    const hasil = await updateBusinessPartnerAddresses('ABCJKT001', 'JL A')
+    assert.strictEqual(hasil.ok, false)
+    assert.strictEqual(hasil.status, 422)
+    assert.strictEqual(hasil.error.code, 'SAP_BUSINESS_ERROR')
+    assert.strictEqual(hasil.requestId, 'r3')
+  })
+
+  test('updateBusinessPartnerAddresses: network error/timeout -> throw SapGatewayError', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    const { updateBusinessPartnerAddresses, SapGatewayError } = require('../../src/services/sapGateway.service')
+    t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed') })
+    await assert.rejects(
+      () => updateBusinessPartnerAddresses('ABCJKT001', 'JL A'),
+      SapGatewayError
+    )
+  })
+
+  test('updateBusinessPartnerAddresses: 2xx dengan body bukan JSON -> SapGatewayError', async (t) => {
+    process.env.SAP_GATEWAY_BASE_URL = 'https://gw.test'
+    process.env.SAP_GATEWAY_API_KEY = 'sgw_test'
+    const { updateBusinessPartnerAddresses, SapGatewayError } = require('../../src/services/sapGateway.service')
+    t.mock.method(globalThis, 'fetch', async () => new Response('<html>bad gateway</html>', { status: 200 }))
+    await assert.rejects(
+      () => updateBusinessPartnerAddresses('ABCJKT001', 'JL A'),
+      (err) => err instanceof SapGatewayError
+    )
+  })
 })

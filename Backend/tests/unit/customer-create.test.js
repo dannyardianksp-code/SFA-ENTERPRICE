@@ -139,6 +139,17 @@ describe('validateCreatePayload — batas panjang', () => {
         assert.ok(errorsFor({ phone: '0'.repeat(31) }).length > 0)
     })
 
+    // Ground truth dari pemilik SAP (2026-12-29): kolom street di SAP
+    // maksimal 100 karakter -- tanpa batas ini di sisi kita, alamat
+    // toko bisa ditolak gateway SAP pas sinkron (lihat buildBusinessPartnerPayload).
+    test('address lebih dari 100 karakter ditolak', () => {
+        assert.ok(errorsFor({ address: 'A'.repeat(101) }).length > 0)
+    })
+
+    test('address tepat 100 karakter diterima', () => {
+        assert.deepStrictEqual(errorsFor({ address: 'A'.repeat(100) }), [])
+    })
+
 })
 
 describe('validateCreatePayload — koordinat', () => {

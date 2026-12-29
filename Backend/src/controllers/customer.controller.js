@@ -985,6 +985,9 @@ const FIELD_MAX_LENGTH = {
     name: { max: 100, label: 'Nama toko' },
     owner_name: { max: 100, label: 'Nama pemilik' },
     phone: { max: 30, label: 'Nomor telepon' },
+    // Ground truth dari pemilik SAP (2026-12-29): kolom street gateway
+    // SAP maksimal 100 karakter.
+    address: { max: 100, label: 'Alamat' },
 }
 
 const parsePositiveInt = (value) => {
