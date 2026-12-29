@@ -62,12 +62,12 @@ describe('arAccountForBranch', () => {
 // boleh "01" Perorangan / "02" Badan Usaha -- teks penuh ("Badan
 // Usaha"/"Perorangan") ditolak SAP ("Value too long").
 describe('jenisCustomerForPkp', () => {
-  test("pkp_status='PKP' -> '02'", () => {
-    assert.strictEqual(jenisCustomerForPkp('PKP'), '02')
+  test("pkp_status='PKP' -> '01'", () => {
+    assert.strictEqual(jenisCustomerForPkp('PKP'), '01')
   })
 
-  test("pkp_status='NON_PKP' -> '01'", () => {
-    assert.strictEqual(jenisCustomerForPkp('NON_PKP'), '01')
+  test("pkp_status='NON_PKP' -> '02'", () => {
+    assert.strictEqual(jenisCustomerForPkp('NON_PKP'), '02')
   })
 })
 
@@ -176,13 +176,13 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.LicTradNum, undefined, 'bukan key whitelist udf gateway ini')
     assert.strictEqual(payload.udf.U_IDU_NamaNPWP, 'PT CONTOH')
     assert.strictEqual(payload.udf.U_IDU_AlmtNPWP, 'JL CONTOH NO 1')
-    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '02', 'ground truth SAP: kode "02" Badan Usaha, bukan teks penuh')
+    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '01', 'ground truth SAP: kode "01" Badan Usaha, bukan teks penuh')
     assert.strictEqual(payload.udf.U_IDU_IDTKU, '01.234.567.8-901.000000000')
     assert.strictEqual(payload.udf.U_Rayon, 'R1')
     assert.strictEqual(payload.udf.U_Wilayah, 'W1')
   })
 
-  test('pkp_status=NON_PKP -> U_PKP "Non PKP" (spasi, tanpa underscore) dan U_IDU_JenisCustomer "01"', () => {
+  test('pkp_status=NON_PKP -> U_PKP "Non PKP" (spasi, tanpa underscore) dan U_IDU_JenisCustomer "02"', () => {
     const payload = buildBusinessPartnerPayload(
       { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812', pkp_status: 'NON_PKP' },
       {
@@ -193,7 +193,7 @@ describe('buildBusinessPartnerPayload', () => {
       }
     )
     assert.strictEqual(payload.udf.U_PKP, 'Non PKP')
-    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '01')
+    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '02')
   })
 
   // Final review #3: DECIMAL (credit_line/debt_line) dibaca balik sebagai

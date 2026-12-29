@@ -758,9 +758,10 @@ const SUB_GROUP_LABELS = {
 const arAccountForBranch = (branch) => ARACCOUNT_BY_BRANCH[branch] ?? null
 
 // Ground truth dari pemilik SAP (2026-12-29): U_IDU_JenisCustomer cuma
-// boleh kode "01"/"02" -- teks penuh ditolak SAP ("Value too long").
+// boleh kode "01" Badan Usaha / "02" Perorangan -- teks penuh ditolak
+// SAP ("Value too long").
 const jenisCustomerForPkp = (pkpStatus) =>
-  pkpStatus === 'PKP' ? '02' : '01'
+  pkpStatus === 'PKP' ? '01' : '02'
 
 // Ground truth dari pemilik SAP (2026-12-29): U_PKP isinya "PKP" / "Non
 // PKP" (spasi, tanpa underscore) -- beda dari enum pkp_status kita.
