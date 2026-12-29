@@ -44,7 +44,12 @@ const Area =
             // channel Industri).
             channel_id: {
                 type: DataTypes.INTEGER
-            }
+            },
+
+            // Rayon & wilayah area -- dipakai sebagai field SAP BusinessPartner
+            // pada payload NOO.
+            rayon: DataTypes.STRING,
+            wilayah: DataTypes.STRING
 
         },
         {

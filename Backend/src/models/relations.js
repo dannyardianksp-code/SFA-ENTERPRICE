@@ -12,6 +12,7 @@ const Activity = require('./activity.model')
 const UserArea = require('./userArea.model')
 const Class = require('./class.model')
 const UserLocation = require('./userLocation.model')
+const PaymentTerms = require('./paymentTerms.model')
 
 
 
@@ -120,6 +121,18 @@ Channel.hasMany(Customer, {
 Customer.belongsTo(Channel, {
 
     foreignKey: 'channel_id'
+
+})
+
+PaymentTerms.hasMany(Customer, {
+
+    foreignKey: 'payment_term_id'
+
+})
+
+Customer.belongsTo(PaymentTerms, {
+
+    foreignKey: 'payment_term_id'
 
 })
 

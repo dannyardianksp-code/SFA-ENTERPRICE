@@ -20,7 +20,10 @@ const Channel =
                 type: DataTypes.STRING
             },
 
-            sap_group_code: DataTypes.INTEGER
+            sap_group_code: DataTypes.INTEGER,
+
+            // List number channel di SAP (ListNum pada BusinessPartner).
+            list_num: DataTypes.INTEGER
 
         },
 

@@ -35,6 +35,30 @@ const Customer = db.define('Customer', {
     noo_sync_attempts: DataTypes.INTEGER,
     noo_sync_started_at: DataTypes.DATE,
 
+    // Field tambahan NOO form expansion (payload BusinessPartner SAP).
+    branch: DataTypes.ENUM('BANDUNG', 'JAKARTA'),
+    sub_group: DataTypes.ENUM('RITEL', 'GROSIR', 'N_USER', 'NKA', 'LKA'),
+    payment_term_id: DataTypes.INTEGER,
+    kelurahan: DataTypes.STRING,
+    kecamatan: DataTypes.STRING,
+    kabupaten: DataTypes.STRING,
+    pkp_status: DataTypes.ENUM('PKP', 'NON_PKP'),
+    nik: DataTypes.STRING,
+    npwp_number: DataTypes.STRING,
+    npwp_nama: DataTypes.STRING,
+    npwp_alamat: DataTypes.TEXT,
+    credit_line: {
+        type: DataTypes.DECIMAL(15, 2),
+        allowNull: false,
+        defaultValue: 0
+    },
+    debt_line: {
+        type: DataTypes.DECIMAL(15, 2),
+        allowNull: false,
+        defaultValue: 0
+    },
+    noo_photo_url: DataTypes.STRING,
+
     // Diisi manual oleh controller update, bukan oleh Sequelize.
     // `timestamps: false` dipertahankan: menyalakannya memaksa adanya
     // created_at juga, sedangkan customer lama tidak punya waktu
