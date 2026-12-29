@@ -3,6 +3,7 @@
 # ===========================
 Backend/node_modules/
 Backend/.env
+Backend/.env.local
 Backend/uploads/
 
 # APK release yang didistribusikan langsung -- binary besar, gak masuk

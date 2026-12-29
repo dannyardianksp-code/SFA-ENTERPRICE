@@ -102,7 +102,6 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.U_IDU_CC_GRPCUST, 'REG')
     assert.strictEqual(payload.udf.U_IDU_CC_SALESMAN, 'S001')
     assert.strictEqual(payload.udf.U_IDU_AREA, 'JKT')
-    assert.strictEqual(payload.shipTo[0].street, 'JL A')
   })
 
   // Task 5, Step 7: shape lengkap -- customer berisi SEMUA field baru
@@ -192,6 +191,67 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.commitmentLimit, 1000000)
     assert.strictEqual(typeof payload.creditLimit, 'number')
     assert.strictEqual(typeof payload.commitmentLimit, 'number')
+  })
+
+  // Ground truth dari panggilan nyata ke gateway SAP sungguhan
+  // (2026-12-29): field opsional yang dikirim `null` ditolak gateway
+  // ("harus berupa teks"/"harus berupa angka") -- opsional di validator
+  // gateway berarti BOLEH TIDAK DIKIRIM, bukan boleh null. Jadi key-nya
+  // harus benar-benar hilang dari payload, bukan diisi null.
+  test('customer.phone null -> payload tidak punya key phone sama sekali', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: null },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual('phone' in payload, false)
+  })
+
+  test('customer.npwp_number null -> payload tidak punya key npwp sama sekali', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812', npwp_number: null },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual('npwp' in payload, false)
+  })
+
+  test('channel.list_num null -> payload tidak punya key priceList sama sekali', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812' },
+      {
+        channel: { code: 'GT', sap_group_code: 102, list_num: null },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual('priceList' in payload, false)
+  })
+
+  // Ground truth sama: gateway create menolak shipTo/billTo TOTAL
+  // ("tidak diizinkan"), bukan cuma soal tipe/bentuknya -- jadi field
+  // ini tidak pernah dikirim, berapa pun isi address-nya.
+  test('payload tidak pernah menyertakan shipTo/billTo -- gateway create menolak keduanya', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812' },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual('shipTo' in payload, false)
+    assert.strictEqual('billTo' in payload, false)
   })
 })
 

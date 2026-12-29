@@ -768,9 +768,16 @@ const idtkuFor = (npwpNumber) => `${npwpNumber || ''}000000`
  * database sama sekali. Dites langsung tanpa DB di
  * tests/unit/noo.controller.test.js.
  *
- * shipTo dan billTo SENGAJA array yang sama persis (brief: "billTo:
- * [sama]") -- NOO tidak membedakan alamat tagih/kirim, keduanya diisi
- * dari alamat customer yang sama.
+ * shipTo/billTo TIDAK PERNAH dikirim -- ground truth dari panggilan
+ * nyata ke gateway SAP sungguhan (2026-12-29): create menolak keduanya
+ * total ("tidak diizinkan"), beda dari asumsi desain awal (optional
+ * berdasar shape GET, belum pernah dites pakai body lengkap).
+ *
+ * phone/npwp/priceList: key-nya DIHILANGKAN SAMA SEKALI kalau nilainya
+ * null/undefined, bukan dikirim sebagai null -- gateway (ground truth
+ * sama) menolak null pada field yang opsional-tapi-bertipe ("harus
+ * berupa teks"/"harus berupa angka"). Opsional di validator gateway ini
+ * berarti boleh tidak dikirim, bukan boleh null.
  *
  * @param {{card_code:string,name:string,address:string,phone:string}} customer
  * @param {{channel:object, area:object, customerGroup:object, submitter:object, paymentTerms:object}} refs
@@ -778,19 +785,10 @@ const idtkuFor = (npwpNumber) => `${npwpNumber || ''}000000`
  */
 const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, submitter, paymentTerms }) => {
 
-    const alamat = [{
-        code: customer.card_code,
-        street: customer.address,
-        country: 'ID',
-    }]
-
-    return {
+    const payload = {
         cardCode: customer.card_code,
         name: customer.name,
         groupCode: channel.sap_group_code,
-        phone: customer.phone,
-        shipTo: alamat,
-        billTo: alamat,
         // Final review (ground truth dari openapi.json gateway SAP sungguhan,
         // lihat percakapan 2026-12-29): body top-level gateway ini camelCase,
         // BUKAN PascalCase -- ListNum/CreditLine/DebtLine lama SALAH nama
@@ -798,16 +796,12 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
         // schema gateway ini (bukan salah nama, gateway-nya memang belum
         // mendukung) -- payment_terms.group_num sengaja TIDAK dikirim ke
         // SAP sampai gateway punya field untuk itu (lihat resolveSapRefs).
-        priceList: channel.list_num ?? null,
         // DECIMAL dibaca balik sebagai string oleh mysql2/Sequelize (mis.
         // setelah retry re-fetch baris dari DB) -- Number(...) sama pola
         // dengan payroll.controller.js:113.
         creditLimit: Number(customer.credit_line),
         commitmentLimit: Number(customer.debt_line),
         arAccount: arAccountForBranch(customer.branch),
-        // npwp: field top-level gateway buat FederalTaxID -- BUKAN udf.LicTradNum
-        // (nama itu tidak ada di whitelist udf gateway ini sama sekali).
-        npwp: customer.npwp_number ?? null,
         udf: {
             U_IDU_CC_CHANNEL: channel.code,
             U_IDU_CC_GRPCUST: customerGroup.code,
@@ -828,6 +822,12 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
             U_Wilayah: area.wilayah,
         },
     }
+
+    if (customer.phone != null) payload.phone = customer.phone
+    if (channel.list_num != null) payload.priceList = channel.list_num
+    if (customer.npwp_number != null) payload.npwp = customer.npwp_number
+
+    return payload
 
 }
 
