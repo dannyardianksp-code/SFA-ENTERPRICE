@@ -109,6 +109,7 @@ const NOO_RELATIONS = [
     { model: Area, attributes: ['id', 'code', 'name'] },
     { model: Channel, attributes: ['id', 'code', 'name'] },
     { model: CustomerGroup, attributes: ['id', 'code', 'name'] },
+    { model: PaymentTerms, attributes: ['id', 'code', 'name'] },
     { model: User, as: 'NooSubmittedBy', attributes: ['id', 'name'] },
     { model: User, as: 'NooDecidedBy', attributes: ['id', 'name'] },
 ]
@@ -691,6 +692,30 @@ const syncingSudahBasi = (customer) =>
 const buildIdempotencyKey = (customerId, attempt) =>
     `noo-${customerId}-attempt-${attempt}`
 
+// Brief Task 5, Step 1 -- kode persis dari brief, TIDAK diinterpretasikan
+// ulang: nilai-nilai ini (mis. '1130100-000-000' buat JAKARTA) adalah
+// nilai bisnis persis dari spec, bukan sesuatu yang boleh "diperbaiki".
+const ARACCOUNT_BY_BRANCH = {
+  JAKARTA: '1130100-000-000',
+  BANDUNG: '1130200-000-000',
+}
+
+const SUB_GROUP_LABELS = {
+  RITEL: 'Ritel',
+  GROSIR: 'Grosir',
+  N_USER: 'N User',
+  NKA: 'NKA',
+  LKA: 'LKA',
+}
+
+const arAccountForBranch = (branch) => ARACCOUNT_BY_BRANCH[branch] ?? null
+
+const jenisCustomerForPkp = (pkpStatus) =>
+  pkpStatus === 'PKP' ? 'Badan Usaha' : 'Perorangan'
+
+// npwpNumber null/empty -> '000000'; present -> npwpNumber + '000000'
+const idtkuFor = (npwpNumber) => `${npwpNumber || ''}000000`
+
 /**
  * Bentuk body `POST /sap/business-partners`, MURNI -- tidak menyentuh
  * database sama sekali. Dites langsung tanpa DB di
@@ -701,10 +726,10 @@ const buildIdempotencyKey = (customerId, attempt) =>
  * dari alamat customer yang sama.
  *
  * @param {{card_code:string,name:string,address:string,phone:string}} customer
- * @param {{channel:object, area:object, customerGroup:object, submitter:object}} refs
+ * @param {{channel:object, area:object, customerGroup:object, submitter:object, paymentTerms:object}} refs
  * @returns {object}
  */
-const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, submitter }) => {
+const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, submitter, paymentTerms }) => {
 
     const alamat = [{
         code: customer.card_code,
@@ -719,11 +744,30 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
         phone: customer.phone,
         shipTo: alamat,
         billTo: alamat,
+        GroupNum: paymentTerms?.group_num ?? null,
+        ListNum: channel.list_num ?? null,
+        CreditLine: customer.credit_line,
+        DebtLine: customer.debt_line,
+        arAccount: arAccountForBranch(customer.branch),
         udf: {
             U_IDU_CC_CHANNEL: channel.code,
             U_IDU_CC_GRPCUST: customerGroup.code,
             U_IDU_CC_SALESMAN: submitter.sap_slpcode,
             U_IDU_AREA: area.code,
+            U_Branch: customer.branch,
+            U_Sub_Group1: SUB_GROUP_LABELS[customer.sub_group],
+            U_Kelurahan: customer.kelurahan,
+            U_Kecamatan: customer.kecamatan,
+            U_Kabupaten: customer.kabupaten,
+            U_PKP: customer.pkp_status,
+            U_IDU_NIK: customer.nik,
+            LicTradNum: customer.npwp_number,
+            U_IDU_NamaNPWP: customer.npwp_nama,
+            U_IDU_AlmtNPWP: customer.npwp_alamat,
+            U_IDU_JenisCustomer: jenisCustomerForPkp(customer.pkp_status),
+            U_IDU_IDTKU: idtkuFor(customer.npwp_number),
+            U_Rayon: area.rayon,
+            U_Wilayah: area.wilayah,
         },
     }
 
@@ -1115,6 +1159,18 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
             name: customer.name,
             address: customer.address,
             phone: customer.phone,
+            branch: customer.branch,
+            sub_group: customer.sub_group,
+            kelurahan: customer.kelurahan,
+            kecamatan: customer.kecamatan,
+            kabupaten: customer.kabupaten,
+            pkp_status: customer.pkp_status,
+            nik: customer.nik,
+            npwp_number: customer.npwp_number,
+            npwp_nama: customer.npwp_nama,
+            npwp_alamat: customer.npwp_alamat,
+            credit_line: customer.credit_line,
+            debt_line: customer.debt_line,
         }
 
         const payload = buildBusinessPartnerPayload(payloadCustomer, refs)
@@ -1440,11 +1496,12 @@ const tulisHasilSinkron = (customerId, channel, hasilSinkron) =>
  */
 const resolveSapRefs = async (customer, t) => {
 
-    const [channel, area, customerGroup, submitter] = await Promise.all([
+    const [channel, area, customerGroup, submitter, paymentTerms] = await Promise.all([
         Channel.findByPk(customer.channel_id, { transaction: t }),
         Area.findByPk(customer.area_id, { transaction: t }),
         CustomerGroup.findByPk(customer.customer_group_id, { transaction: t }),
         User.findByPk(customer.noo_submitted_by, { transaction: t }),
+        PaymentTerms.findByPk(customer.payment_term_id, { transaction: t }),
     ])
 
     // SEMUA pengecekan di bawah ini SEBELUM increment attempt / ubah
@@ -1491,7 +1548,14 @@ const resolveSapRefs = async (customer, t) => {
         }
     }
 
-    return { refs: { channel, area, customerGroup, submitter } }
+    if (!paymentTerms) {
+        return {
+            status: 400,
+            message: 'payment term NOO ini tidak ditemukan, hubungi admin',
+        }
+    }
+
+    return { refs: { channel, area, customerGroup, submitter, paymentTerms } }
 
 }
 
@@ -1906,5 +1970,8 @@ exports.validateNooExpansionFields = validateNooExpansionFields
 // cabang dryRun) bisa diuji unit tanpa DB/HTTP sungguhan, lewat mock
 // globalThis.fetch -- lihat tests/unit/noo.controller.test.js.
 exports.__jalankanSinkronKeSap = jalankanSinkronKeSap
+exports.__arAccountForBranch = arAccountForBranch
+exports.__jenisCustomerForPkp = jenisCustomerForPkp
+exports.__idtkuFor = idtkuFor
 exports.__syncingSudahBasi = syncingSudahBasi
 exports.__BATAS_SYNCING_BASI_MS = BATAS_SYNCING_BASI_MS

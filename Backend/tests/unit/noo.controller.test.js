@@ -10,6 +10,9 @@ const {
   __jalankanSinkronKeSap: jalankanSinkronKeSap,
   __syncingSudahBasi: syncingSudahBasi,
   __BATAS_SYNCING_BASI_MS: BATAS_SYNCING_BASI_MS,
+  __arAccountForBranch: arAccountForBranch,
+  __jenisCustomerForPkp: jenisCustomerForPkp,
+  __idtkuFor: idtkuFor,
 } = require('../../src/controllers/noo.controller')
 const Customer = require('../../src/models/customer.model')
 const NooSyncLog = require('../../src/models/nooSyncLog.model')
@@ -31,6 +34,51 @@ describe('buildIdempotencyKey', () => {
   })
 })
 
+// Task 5, Step 1: tiga helper murni (arAccountForBranch/jenisCustomerForPkp/
+// idtkuFor) -- table-driven, kode helper-nya sendiri persis dari brief.
+describe('arAccountForBranch', () => {
+  for (const [branch, akun] of [
+    ['JAKARTA', '1130100-000-000'],
+    ['BANDUNG', '1130200-000-000'],
+  ]) {
+    test(`${branch} -> ${akun}`, () => {
+      assert.strictEqual(arAccountForBranch(branch), akun)
+    })
+  }
+
+  test('branch tidak dikenal -> null', () => {
+    assert.strictEqual(arAccountForBranch('SURABAYA'), null)
+  })
+})
+
+describe('jenisCustomerForPkp', () => {
+  test("pkp_status='PKP' -> 'Badan Usaha'", () => {
+    assert.strictEqual(jenisCustomerForPkp('PKP'), 'Badan Usaha')
+  })
+
+  test("pkp_status='NON_PKP' -> 'Perorangan'", () => {
+    assert.strictEqual(jenisCustomerForPkp('NON_PKP'), 'Perorangan')
+  })
+})
+
+describe('idtkuFor', () => {
+  test('npwpNumber terisi -> npwpNumber + 000000', () => {
+    assert.strictEqual(idtkuFor('01.234.567.8-901.000'), '01.234.567.8-901.000000000')
+  })
+
+  test('npwpNumber null -> 000000', () => {
+    assert.strictEqual(idtkuFor(null), '000000')
+  })
+
+  test('npwpNumber undefined -> 000000', () => {
+    assert.strictEqual(idtkuFor(undefined), '000000')
+  })
+
+  test('npwpNumber string kosong -> 000000', () => {
+    assert.strictEqual(idtkuFor(''), '000000')
+  })
+})
+
 describe('buildBusinessPartnerPayload', () => {
   test('groupCode dari channel.sap_group_code, UDF dari channel/customerGroup/area/submitter', () => {
     const payload = buildBusinessPartnerPayload(
@@ -49,6 +97,60 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.U_IDU_CC_SALESMAN, 'S001')
     assert.strictEqual(payload.udf.U_IDU_AREA, 'JKT')
     assert.strictEqual(payload.shipTo[0].street, 'JL A')
+  })
+
+  // Task 5, Step 7: shape lengkap -- customer berisi SEMUA field baru
+  // (branch/sub_group/tax identity/credit/debt), refs berisi
+  // paymentTerms + channel.list_num + area.rayon/wilayah.
+  test('customer & refs lengkap -> semua key SAP BusinessPartner baru terisi persis', () => {
+    const payload = buildBusinessPartnerPayload(
+      {
+        card_code: 'ABCJKT001',
+        name: 'TOKO A',
+        address: 'JL A',
+        phone: '0812',
+        branch: 'JAKARTA',
+        sub_group: 'RITEL',
+        kelurahan: 'Kel A',
+        kecamatan: 'Kec A',
+        kabupaten: 'Kab A',
+        pkp_status: 'PKP',
+        nik: '1234567890123456',
+        npwp_number: '01.234.567.8-901.000',
+        npwp_nama: 'PT CONTOH',
+        npwp_alamat: 'JL CONTOH NO 1',
+        credit_line: 5000000,
+        debt_line: 1000000,
+      },
+      {
+        channel: { code: 'GT', sap_group_code: 102, list_num: 7 },
+        area: { code: 'JKT', rayon: 'R1', wilayah: 'W1' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+        paymentTerms: { group_num: 3 },
+      }
+    )
+
+    assert.strictEqual(payload.GroupNum, 3)
+    assert.strictEqual(payload.ListNum, 7)
+    assert.strictEqual(payload.CreditLine, 5000000)
+    assert.strictEqual(payload.DebtLine, 1000000)
+    assert.strictEqual(payload.arAccount, '1130100-000-000')
+
+    assert.strictEqual(payload.udf.U_Branch, 'JAKARTA')
+    assert.strictEqual(payload.udf.U_Sub_Group1, 'Ritel', 'harus LABEL, bukan enum RITEL')
+    assert.strictEqual(payload.udf.U_Kelurahan, 'Kel A')
+    assert.strictEqual(payload.udf.U_Kecamatan, 'Kec A')
+    assert.strictEqual(payload.udf.U_Kabupaten, 'Kab A')
+    assert.strictEqual(payload.udf.U_PKP, 'PKP')
+    assert.strictEqual(payload.udf.U_IDU_NIK, '1234567890123456')
+    assert.strictEqual(payload.udf.LicTradNum, '01.234.567.8-901.000')
+    assert.strictEqual(payload.udf.U_IDU_NamaNPWP, 'PT CONTOH')
+    assert.strictEqual(payload.udf.U_IDU_AlmtNPWP, 'JL CONTOH NO 1')
+    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, 'Badan Usaha')
+    assert.strictEqual(payload.udf.U_IDU_IDTKU, '01.234.567.8-901.000000000')
+    assert.strictEqual(payload.udf.U_Rayon, 'R1')
+    assert.strictEqual(payload.udf.U_Wilayah, 'W1')
   })
 })
 
