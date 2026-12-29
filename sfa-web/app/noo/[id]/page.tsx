@@ -83,6 +83,7 @@ export default function NooDetailPage() {
     const [noo, setNoo] = useState<any>(null)
     const [loading, setLoading] = useState(true)
     const [notFound, setNotFound] = useState(false)
+    const [loadErrorMessage, setLoadErrorMessage] = useState<string | null>(null)
 
     const [creditLine, setCreditLine] = useState('')
     const [debtLine, setDebtLine] = useState('')
@@ -105,7 +106,15 @@ export default function NooDetailPage() {
         })
 
         if (!res.ok) {
-            setNotFound(true)
+            // Hanya 404 ASLI yang dianggap "tidak ditemukan" -- status lain
+            // (401/403/500/dll) dapat pesan sendiri supaya tidak menyesatkan
+            // (bundled minor review).
+            if (res.status === 404) {
+                setNotFound(true)
+            } else {
+                const data = await res.json().catch(() => ({}))
+                setLoadErrorMessage(data.message || 'Gagal memuat data.')
+            }
             setLoading(false)
             return
         }
@@ -113,12 +122,21 @@ export default function NooDetailPage() {
         const data = await res.json()
 
         setNoo(data)
+        setNotFound(false)
+        setLoadErrorMessage(null)
         setLoading(false)
     }
 
     useEffect(() => {
         if (params.id) {
-            fetchNoo()
+            // fetchNoo() bisa throw (network gagal/JSON rusak) -- tanpa catch
+            // di sini exception propagate tak tertangani dan "Loading..."
+            // nyangkut selamanya karena setLoading(false) tak pernah
+            // terpanggil (Important 1 review).
+            fetchNoo().catch(() => {
+                setLoadErrorMessage('Gagal memuat data, periksa koneksi.')
+                setLoading(false)
+            })
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [params.id])
@@ -132,7 +150,10 @@ export default function NooDetailPage() {
         try {
             await fetchNoo()
         } catch {
-            setDecideError('Gagal memuat ulang, muat ulang halaman.')
+            // Jangan timpa pesan error decide yang lebih spesifik (mis. pesan
+            // backend asli untuk status >= 500) kalau sudah ada yang di-set
+            // sebelum reload ini dipanggil (Important 1 review).
+            setDecideError((prev) => prev ?? 'Gagal memuat ulang, muat ulang halaman.')
         }
     }
 
@@ -157,22 +178,36 @@ export default function NooDetailPage() {
 
         try {
 
-            const token = getToken()
+            let res: Response
+            let data: any
 
-            const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    action: 'APPROVE',
-                    credit_line: parsedCreditLine,
-                    debt_line: parsedDebtLine,
+            try {
+                const token = getToken()
+
+                res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`
+                    },
+                    body: JSON.stringify({
+                        action: 'APPROVE',
+                        credit_line: parsedCreditLine,
+                        debt_line: parsedDebtLine,
+                    })
                 })
-            })
 
-            const data = await res.json().catch(() => ({}))
+                data = await res.json().catch(() => ({}))
+            } catch {
+                // fetch() sendiri gagal (koneksi putus) atau response bukan
+                // JSON sama sekali -- hasil sebenarnya tidak diketahui, backend
+                // mungkin sudah memproses approve (SAP call sinkron sampai
+                // ~75 detik). Muat ulang supaya UI tidak diam dengan data basi
+                // (Important 1 review).
+                setDecideError('Hasil tidak diketahui (koneksi terputus) -- data dimuat ulang, periksa status.')
+                await reloadAfterDecide()
+                return
+            }
 
             if (!res.ok) {
                 if (res.status === 409) {
@@ -189,6 +224,14 @@ export default function NooDetailPage() {
                 // hubungi admin" dari resolveSapRefs) ditampilkan apa adanya
                 // -- BUKAN diganti pesan generik.
                 setDecideError(data.message || 'Gagal memproses persetujuan.')
+
+                // Untuk >= 500, safety-net backend sendiri bisa saja sudah
+                // memindahkan baris ke SYNC_FAILED selama approve berjalan --
+                // muat ulang supaya UI tidak nyangkut di PENDING_APPROVAL basi
+                // (Important 1 review).
+                if (res.status >= 500) {
+                    await reloadAfterDecide()
+                }
                 return
             }
 
@@ -213,18 +256,27 @@ export default function NooDetailPage() {
 
         try {
 
-            const token = getToken()
+            let res: Response
+            let data: any
 
-            const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`
-                },
-                body: JSON.stringify({ action: 'REJECT', reason: reason.trim() })
-            })
+            try {
+                const token = getToken()
 
-            const data = await res.json().catch(() => ({}))
+                res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`
+                    },
+                    body: JSON.stringify({ action: 'REJECT', reason: reason.trim() })
+                })
+
+                data = await res.json().catch(() => ({}))
+            } catch {
+                setDecideError('Hasil tidak diketahui (koneksi terputus) -- data dimuat ulang, periksa status.')
+                await reloadAfterDecide()
+                return
+            }
 
             if (!res.ok) {
                 if (res.status === 409) {
@@ -233,6 +285,10 @@ export default function NooDetailPage() {
                 }
 
                 setDecideError(data.message || 'Gagal memproses penolakan.')
+
+                if (res.status >= 500) {
+                    await reloadAfterDecide()
+                }
                 return
             }
 
@@ -254,11 +310,15 @@ export default function NooDetailPage() {
         )
     }
 
-    if (notFound || !noo) {
+    if (notFound || loadErrorMessage || !noo) {
         return (
             <div className="max-w-5xl mx-auto p-6">
                 <div className="bg-white rounded-3xl shadow-xl p-8">
-                    <p className="text-slate-500">New Outlet Order tidak ditemukan.</p>
+                    <p className="text-slate-500">
+                        {notFound
+                            ? 'New Outlet Order tidak ditemukan.'
+                            : loadErrorMessage || 'Gagal memuat data.'}
+                    </p>
                     <button
                         onClick={() => router.push('/noo')}
                         className="mt-4 border border-slate-300 px-4 py-2 rounded-xl"
@@ -366,12 +426,20 @@ export default function NooDetailPage() {
             {sapSyncResult && (
                 <div
                     className={`rounded-3xl shadow-lg p-6 mb-6 ${
-                        sapSyncResult.status === 'SYNC_FAILED' ? 'bg-red-50' : 'bg-green-50'
+                        sapSyncResult.status === 'SYNCED'
+                            ? 'bg-green-50'
+                            : sapSyncResult.status === 'DRY_RUN'
+                                ? 'bg-amber-50'
+                                : 'bg-red-50'
                     }`}
                 >
                     <h2 className="text-lg font-bold text-slate-900 mb-2">Hasil Sinkron SAP</h2>
                     <p className="font-semibold">
-                        {STATUS_BADGE[sapSyncResult.status]?.label ?? sapSyncResult.status}
+                        {sapSyncResult.status === 'SYNCED'
+                            ? 'Tersinkron ke SAP'
+                            : sapSyncResult.status === 'DRY_RUN'
+                                ? 'Dry Run — belum tersinkron ke SAP'
+                                : STATUS_BADGE[sapSyncResult.status]?.label ?? sapSyncResult.status}
                     </p>
                     {sapSyncResult.error && (
                         <p className="text-red-700 mt-2">{sapSyncResult.error}</p>

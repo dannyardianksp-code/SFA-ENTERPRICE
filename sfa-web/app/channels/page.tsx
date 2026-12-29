@@ -186,8 +186,14 @@ export default function ChannelsPage() {
                                 inputMode="numeric"
                                 value={form.list_num}
                                 onChange={(e) => setForm({ ...form, list_num: e.target.value })}
-                                className="w-full mt-2 border rounded-xl p-3"
+                                disabled={!editId}
+                                className="w-full mt-2 border rounded-xl p-3 disabled:bg-slate-100 disabled:text-slate-400"
                             />
+                            {!editId && (
+                                <p className="text-xs text-slate-400 mt-1">
+                                    Isi lewat Edit setelah data berhasil dibuat
+                                </p>
+                            )}
                         </div>
 
                         <div className="flex gap-3">

@@ -151,8 +151,8 @@ export default function PaymentTermsPage() {
                     💳 Payment Terms Management
                 </h1>
                 <p className="text-slate-500 mt-1">
-                    Termin pembayaran customer -- Group Num dipakai sebagai
-                    PaymentTermsGroupCode saat sinkron ke SAP.
+                    Termin pembayaran customer -- Group Num disimpan sebagai
+                    data admin; belum dikirim ke SAP.
                 </p>
             </div>
 
@@ -193,8 +193,14 @@ export default function PaymentTermsPage() {
                                 step="1"
                                 value={form.group_num}
                                 onChange={(e) => setForm({ ...form, group_num: e.target.value })}
-                                className="w-full mt-2 border rounded-xl p-3"
+                                disabled={!editId}
+                                className="w-full mt-2 border rounded-xl p-3 disabled:bg-slate-100 disabled:text-slate-400"
                             />
+                            {!editId && (
+                                <p className="text-xs text-slate-400 mt-1">
+                                    Isi lewat Edit setelah data berhasil dibuat
+                                </p>
+                            )}
                         </div>
 
                         <div className="flex gap-3">
