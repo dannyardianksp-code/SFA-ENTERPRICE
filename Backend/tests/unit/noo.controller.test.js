@@ -3,6 +3,7 @@ const assert = require('node:assert')
 const {
   buildBusinessPartnerPayload,
   buildIdempotencyKey,
+  validateNooExpansionFields,
   __jalankanSinkronKeSap: jalankanSinkronKeSap,
   __syncingSudahBasi: syncingSudahBasi,
   __BATAS_SYNCING_BASI_MS: BATAS_SYNCING_BASI_MS,
@@ -37,6 +38,128 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.U_IDU_AREA, 'JKT')
     assert.strictEqual(payload.shipTo[0].street, 'JL A')
   })
+})
+
+describe('validateNooExpansionFields', () => {
+
+  // Payload lengkap dan sah (truth table brief Task 3) -- tiap tes
+  // mem-patch field yang ingin diperiksa, sisanya tetap valid supaya
+  // errornya cuma datang dari satu field yang diuji.
+  const payloadValid = (patch = {}) => ({
+    branch: 'JAKARTA',
+    sub_group: 'RITEL',
+    payment_term_id: 1,
+    kelurahan: 'Kel A',
+    kecamatan: 'Kec A',
+    kabupaten: 'Kab A',
+    pkp_status: 'NON_PKP',
+    nik: '1234567890123456',
+    ...patch,
+  })
+
+  test('payload lengkap & sah -> tidak ada error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid())
+    assert.deepStrictEqual(errors, [])
+  })
+
+  test('branch tidak dikirim -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ branch: undefined }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('branch nilai tidak valid (bukan BANDUNG/JAKARTA) -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ branch: 'SURABAYA' }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('sub_group tidak dikirim -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ sub_group: undefined }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('sub_group nilai tidak valid -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ sub_group: 'RETAIL' }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('payment_term_id tidak dikirim -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ payment_term_id: undefined }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('payment_term_id bukan positive int -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ payment_term_id: -1 }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('payment_term_id sah -> lolos ke values.paymentTermId sebagai angka, DB existence check bukan tanggung jawab fungsi ini', () => {
+    const { errors, values } = validateNooExpansionFields(payloadValid({ payment_term_id: '7' }))
+    assert.deepStrictEqual(errors, [])
+    assert.strictEqual(values.paymentTermId, 7)
+  })
+
+  for (const field of ['kelurahan', 'kecamatan', 'kabupaten']) {
+    test(`${field} kosong -> error`, () => {
+      const { errors } = validateNooExpansionFields(payloadValid({ [field]: '  ' }))
+      assert.ok(errors.length > 0)
+    })
+  }
+
+  test('pkp_status tidak dikirim -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ pkp_status: undefined, nik: undefined }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('pkp_status nilai tidak valid -> error', () => {
+    const { errors } = validateNooExpansionFields(payloadValid({ pkp_status: 'LAINNYA', nik: undefined }))
+    assert.ok(errors.length > 0)
+  })
+
+  test('pkp_status=NON_PKP tanpa nik -> error', () => {
+    const { errors } = validateNooExpansionFields(
+      payloadValid({ pkp_status: 'NON_PKP', nik: undefined })
+    )
+    assert.ok(errors.length > 0)
+  })
+
+  test('pkp_status=NON_PKP dengan nik dan tanpa field npwp -> lolos', () => {
+    const { errors } = validateNooExpansionFields(
+      payloadValid({ pkp_status: 'NON_PKP', nik: '1234567890123456' })
+    )
+    assert.deepStrictEqual(errors, [])
+  })
+
+  test('pkp_status=PKP tanpa field npwp -> error', () => {
+    const { errors } = validateNooExpansionFields(
+      payloadValid({ pkp_status: 'PKP', nik: undefined })
+    )
+    assert.ok(errors.length > 0)
+  })
+
+  test('pkp_status=PKP dengan ketiga field npwp dan tanpa nik -> lolos', () => {
+    const { errors } = validateNooExpansionFields(
+      payloadValid({
+        pkp_status: 'PKP',
+        nik: undefined,
+        npwp_number: '01.234.567.8-901.000',
+        npwp_nama: 'PT CONTOH',
+        npwp_alamat: 'JL CONTOH NO 1',
+      })
+    )
+    assert.deepStrictEqual(errors, [])
+  })
+
+  test('pkp_status=PKP dengan sebagian field npwp saja -> error', () => {
+    const { errors } = validateNooExpansionFields(
+      payloadValid({
+        pkp_status: 'PKP',
+        nik: undefined,
+        npwp_number: '01.234.567.8-901.000',
+      })
+    )
+    assert.ok(errors.length > 0)
+  })
+
 })
 
 // Important 2 review: jalankanSinkronKeSap TIDAK PERNAH DB/HTTP sungguhan

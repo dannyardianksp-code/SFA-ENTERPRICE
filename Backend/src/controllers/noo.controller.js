@@ -70,6 +70,9 @@ const Class =
 const User =
     require('../models/user.model')
 
+const PaymentTerms =
+    require('../models/paymentTerms.model')
+
 const NooSyncLog =
     require('../models/nooSyncLog.model')
 
@@ -152,6 +155,110 @@ const suffixCardCodeTertinggi = async (prefix) => {
 
 }
 
+const BRANCH_VALUES = ['BANDUNG', 'JAKARTA']
+const SUB_GROUP_VALUES = ['RITEL', 'GROSIR', 'N_USER', 'NKA', 'LKA']
+const PKP_STATUS_VALUES = ['PKP', 'NON_PKP']
+
+// Lokal, bukan diimpor dari customer.controller.js -- parsePositiveInt di
+// sana tidak diekspor (lihat brief Task 3).
+const parsePositiveInt = (value) => {
+    if (value === undefined || value === null || String(value).trim() === '') {
+        return null
+    }
+
+    const n = Number(value)
+
+    return Number.isInteger(n) && n > 0 ? n : null
+}
+
+const trimOrNull = (v) => typeof v === 'string' ? (v.trim() || null) : null
+
+/**
+ * Validasi field-field NOO form expansion (brief Task 3), PURE --
+ * sama gaya dengan validateCreatePayload di customer.controller.js. Truth
+ * table persis brief, tidak direderivasi di sini:
+ *  - branch, sub_group, payment_term_id, kelurahan, kecamatan, kabupaten,
+ *    pkp_status: WAJIB selalu.
+ *  - nik: wajib HANYA kalau pkp_status === 'NON_PKP'.
+ *  - npwp_number/npwp_nama/npwp_alamat: wajib BERTIGA HANYA kalau
+ *    pkp_status === 'PKP'.
+ *
+ * payment_term_id di sini HANYA diperiksa bentuknya (positive int) --
+ * keberadaannya di tabel payment_terms dicek di exports.create lewat
+ * PaymentTerms.findByPk, sama pola dengan customer_group_id/area_id/
+ * channel_id di validateCreatePayload.
+ *
+ * @param {object} body req.body
+ * @returns {{errors: string[], values: object}}
+ */
+const validateNooExpansionFields = (body = {}) => {
+
+    const errors = []
+
+    const branch = typeof body.branch === 'string' ? body.branch.trim() : ''
+
+    if (!BRANCH_VALUES.includes(branch)) {
+        errors.push('Branch wajib diisi dan harus BANDUNG atau JAKARTA.')
+    }
+
+    const subGroup = typeof body.sub_group === 'string' ? body.sub_group.trim() : ''
+
+    if (!SUB_GROUP_VALUES.includes(subGroup)) {
+        errors.push('Sub group wajib diisi dan harus salah satu dari RITEL, GROSIR, N_USER, NKA, LKA.')
+    }
+
+    const paymentTermId = parsePositiveInt(body.payment_term_id)
+
+    if (paymentTermId === null) {
+        errors.push('Payment term wajib dipilih.')
+    }
+
+    const kelurahan = typeof body.kelurahan === 'string' ? body.kelurahan.trim() : ''
+    const kecamatan = typeof body.kecamatan === 'string' ? body.kecamatan.trim() : ''
+    const kabupaten = typeof body.kabupaten === 'string' ? body.kabupaten.trim() : ''
+
+    if (!kelurahan) errors.push('Kelurahan wajib diisi.')
+    if (!kecamatan) errors.push('Kecamatan wajib diisi.')
+    if (!kabupaten) errors.push('Kabupaten wajib diisi.')
+
+    const pkpStatus = typeof body.pkp_status === 'string' ? body.pkp_status.trim() : ''
+
+    if (!PKP_STATUS_VALUES.includes(pkpStatus)) {
+        errors.push('Status PKP wajib diisi dan harus PKP atau NON_PKP.')
+    }
+
+    const nik = trimOrNull(body.nik)
+    const npwpNumber = trimOrNull(body.npwp_number)
+    const npwpNama = trimOrNull(body.npwp_nama)
+    const npwpAlamat = trimOrNull(body.npwp_alamat)
+
+    if (pkpStatus === 'NON_PKP' && !nik) {
+        errors.push('NIK wajib diisi untuk status PKP NON_PKP.')
+    }
+
+    if (pkpStatus === 'PKP' && (!npwpNumber || !npwpNama || !npwpAlamat)) {
+        errors.push('Nomor NPWP, nama NPWP, dan alamat NPWP wajib diisi untuk status PKP.')
+    }
+
+    return {
+        errors,
+        values: {
+            branch,
+            subGroup,
+            paymentTermId,
+            kelurahan,
+            kecamatan,
+            kabupaten,
+            pkpStatus,
+            nik,
+            npwpNumber,
+            npwpNama,
+            npwpAlamat,
+        },
+    }
+
+}
+
 exports.create =
 async (req, res) => {
 
@@ -166,6 +273,9 @@ async (req, res) => {
         }
 
         const { errors, values } = validateCreatePayload(req.body)
+        const nooFields = validateNooExpansionFields(req.body)
+
+        errors.push(...nooFields.errors)
 
         if (errors.length > 0) {
             return sendError(res, 400, errors[0])
@@ -193,17 +303,19 @@ async (req, res) => {
 
         // Referensi dibutuhkan untuk MEMBENTUK code (SFA) dan card_code
         // (SAP) -- bukan cuma validasi keberadaan.
-        const [group, area, channel, kelas] = await Promise.all([
+        const [group, area, channel, kelas, paymentTerm] = await Promise.all([
             CustomerGroup.findByPk(values.customerGroupId),
             Area.findByPk(values.areaId),
             Channel.findByPk(values.channelId),
             values.classId ? Class.findByPk(values.classId) : Promise.resolve(null),
+            PaymentTerms.findByPk(nooFields.values.paymentTermId),
         ])
 
         if (!group) return sendError(res, 400, 'Customer group tidak ditemukan.')
         if (!area) return sendError(res, 400, 'Area tidak ditemukan.')
         if (!channel) return sendError(res, 400, 'Channel tidak ditemukan.')
         if (values.classId && !kelas) return sendError(res, 400, 'Class tidak ditemukan.')
+        if (!paymentTerm) return sendError(res, 400, 'Payment term tidak ditemukan.')
 
         if (!group.code) {
             return sendError(
@@ -287,6 +399,17 @@ async (req, res) => {
                     area_id: values.areaId,
                     channel_id: values.channelId,
                     class_id: values.classId,
+                    branch: nooFields.values.branch,
+                    sub_group: nooFields.values.subGroup,
+                    payment_term_id: nooFields.values.paymentTermId,
+                    kelurahan: nooFields.values.kelurahan,
+                    kecamatan: nooFields.values.kecamatan,
+                    kabupaten: nooFields.values.kabupaten,
+                    pkp_status: nooFields.values.pkpStatus,
+                    nik: nooFields.values.nik,
+                    npwp_number: nooFields.values.npwpNumber,
+                    npwp_nama: nooFields.values.npwpNama,
+                    npwp_alamat: nooFields.values.npwpAlamat,
                 })
 
                 break
@@ -1736,6 +1859,7 @@ async (req, res) => {
 
 exports.buildIdempotencyKey = buildIdempotencyKey
 exports.buildBusinessPartnerPayload = buildBusinessPartnerPayload
+exports.validateNooExpansionFields = validateNooExpansionFields
 
 // Export TEST-ONLY (prefix __ menandai bukan bagian API publik controller
 // ini -- routes/noo.routes.js tidak dan tidak boleh memanggil ini
