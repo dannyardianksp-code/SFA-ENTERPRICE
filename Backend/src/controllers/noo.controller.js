@@ -757,8 +757,15 @@ const SUB_GROUP_LABELS = {
 
 const arAccountForBranch = (branch) => ARACCOUNT_BY_BRANCH[branch] ?? null
 
+// Ground truth dari pemilik SAP (2026-12-29): U_IDU_JenisCustomer cuma
+// boleh kode "01"/"02" -- teks penuh ditolak SAP ("Value too long").
 const jenisCustomerForPkp = (pkpStatus) =>
-  pkpStatus === 'PKP' ? 'Badan Usaha' : 'Perorangan'
+  pkpStatus === 'PKP' ? '02' : '01'
+
+// Ground truth dari pemilik SAP (2026-12-29): U_PKP isinya "PKP" / "Non
+// PKP" (spasi, tanpa underscore) -- beda dari enum pkp_status kita.
+const pkpLabelForSap = (pkpStatus) =>
+  pkpStatus === 'PKP' ? 'PKP' : 'Non PKP'
 
 // npwpNumber null/empty -> '000000'; present -> npwpNumber + '000000'
 const idtkuFor = (npwpNumber) => `${npwpNumber || ''}000000`
@@ -812,7 +819,7 @@ const buildBusinessPartnerPayload = (customer, { channel, area, customerGroup, s
             U_Kelurahan: customer.kelurahan,
             U_Kecamatan: customer.kecamatan,
             U_Kabupaten: customer.kabupaten,
-            U_PKP: customer.pkp_status,
+            U_PKP: pkpLabelForSap(customer.pkp_status),
             U_IDU_NIK: customer.nik,
             U_IDU_NamaNPWP: customer.npwp_nama,
             U_IDU_AlmtNPWP: customer.npwp_alamat,
@@ -2071,6 +2078,7 @@ exports.validateNooExpansionFields = validateNooExpansionFields
 exports.__jalankanSinkronKeSap = jalankanSinkronKeSap
 exports.__arAccountForBranch = arAccountForBranch
 exports.__jenisCustomerForPkp = jenisCustomerForPkp
+exports.__pkpLabelForSap = pkpLabelForSap
 exports.__idtkuFor = idtkuFor
 exports.__syncingSudahBasi = syncingSudahBasi
 exports.__BATAS_SYNCING_BASI_MS = BATAS_SYNCING_BASI_MS

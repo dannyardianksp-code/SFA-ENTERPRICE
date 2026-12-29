@@ -13,6 +13,7 @@ const {
   __BATAS_SYNCING_BASI_MS: BATAS_SYNCING_BASI_MS,
   __arAccountForBranch: arAccountForBranch,
   __jenisCustomerForPkp: jenisCustomerForPkp,
+  __pkpLabelForSap: pkpLabelForSap,
   __idtkuFor: idtkuFor,
 } = require('../../src/controllers/noo.controller')
 const Customer = require('../../src/models/customer.model')
@@ -57,13 +58,29 @@ describe('arAccountForBranch', () => {
   })
 })
 
+// Ground truth dari pemilik SAP (2026-12-29): U_IDU_JenisCustomer cuma
+// boleh "01" Perorangan / "02" Badan Usaha -- teks penuh ("Badan
+// Usaha"/"Perorangan") ditolak SAP ("Value too long").
 describe('jenisCustomerForPkp', () => {
-  test("pkp_status='PKP' -> 'Badan Usaha'", () => {
-    assert.strictEqual(jenisCustomerForPkp('PKP'), 'Badan Usaha')
+  test("pkp_status='PKP' -> '02'", () => {
+    assert.strictEqual(jenisCustomerForPkp('PKP'), '02')
   })
 
-  test("pkp_status='NON_PKP' -> 'Perorangan'", () => {
-    assert.strictEqual(jenisCustomerForPkp('NON_PKP'), 'Perorangan')
+  test("pkp_status='NON_PKP' -> '01'", () => {
+    assert.strictEqual(jenisCustomerForPkp('NON_PKP'), '01')
+  })
+})
+
+// Ground truth dari pemilik SAP (2026-12-29): U_PKP isinya "PKP" / "Non
+// PKP" (spasi, tanpa underscore) -- beda dari enum pkp_status kita
+// ('PKP'/'NON_PKP').
+describe('pkpLabelForSap', () => {
+  test("pkp_status='PKP' -> 'PKP'", () => {
+    assert.strictEqual(pkpLabelForSap('PKP'), 'PKP')
+  })
+
+  test("pkp_status='NON_PKP' -> 'Non PKP'", () => {
+    assert.strictEqual(pkpLabelForSap('NON_PKP'), 'Non PKP')
   })
 })
 
@@ -159,10 +176,24 @@ describe('buildBusinessPartnerPayload', () => {
     assert.strictEqual(payload.udf.LicTradNum, undefined, 'bukan key whitelist udf gateway ini')
     assert.strictEqual(payload.udf.U_IDU_NamaNPWP, 'PT CONTOH')
     assert.strictEqual(payload.udf.U_IDU_AlmtNPWP, 'JL CONTOH NO 1')
-    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, 'Badan Usaha')
+    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '02', 'ground truth SAP: kode "02" Badan Usaha, bukan teks penuh')
     assert.strictEqual(payload.udf.U_IDU_IDTKU, '01.234.567.8-901.000000000')
     assert.strictEqual(payload.udf.U_Rayon, 'R1')
     assert.strictEqual(payload.udf.U_Wilayah, 'W1')
+  })
+
+  test('pkp_status=NON_PKP -> U_PKP "Non PKP" (spasi, tanpa underscore) dan U_IDU_JenisCustomer "01"', () => {
+    const payload = buildBusinessPartnerPayload(
+      { card_code: 'ABCJKT001', name: 'TOKO A', address: 'JL A', phone: '0812', pkp_status: 'NON_PKP' },
+      {
+        channel: { code: 'GT', sap_group_code: 102 },
+        area: { code: 'JKT' },
+        customerGroup: { code: 'REG' },
+        submitter: { sap_slpcode: 'S001' },
+      }
+    )
+    assert.strictEqual(payload.udf.U_PKP, 'Non PKP')
+    assert.strictEqual(payload.udf.U_IDU_JenisCustomer, '01')
   })
 
   // Final review #3: DECIMAL (credit_line/debt_line) dibaca balik sebagai
