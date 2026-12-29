@@ -20,6 +20,7 @@ import {
     FileSpreadsheet,
     Building2,
     CreditCard,
+    CheckCircle2,
 } from 'lucide-react'
 
 // Dipisah dari LucideIcon (tidak konsisten diekspor tiap versi paket) --
@@ -69,6 +70,7 @@ export const SIDEBAR_MENU_GROUPS: SidebarMenuGroup[] = [
             { key: 'report', href: '/report', label: 'Report', icon: BarChart3 },
             { key: 'liveTracking', href: '/live-tracking', label: 'Live Tracking', icon: Navigation },
             { key: 'attendance', href: '/attendance', label: 'Attendance', icon: Clock },
+            { key: 'nooApproval', href: '/noo', label: 'Approval NOO', icon: CheckCircle2 },
         ],
     },
     {
