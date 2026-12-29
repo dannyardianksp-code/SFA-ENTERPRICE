@@ -1,0 +1,402 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import { useParams, useRouter } from 'next/navigation'
+import { API_BASE_URL, resolvePhotoUrl } from '@/app/utils/api-config'
+import { getToken } from '@/app/utils/auth'
+
+// Mirror mobile NooStatusBadge's labels/colors (same copy used by
+// app/noo/page.tsx's STATUS_BADGE).
+const STATUS_BADGE: Record<string, { label: string; className: string }> = {
+    PENDING_APPROVAL: { label: 'Menunggu Persetujuan', className: 'bg-amber-100 text-amber-700' },
+    REJECTED: { label: 'Ditolak', className: 'bg-red-100 text-red-700' },
+    SYNCING: { label: 'Sedang Sinkron', className: 'bg-blue-100 text-blue-700' },
+    SYNC_FAILED: { label: 'Sinkron Gagal', className: 'bg-red-100 text-red-700' },
+    DRY_RUN: { label: 'Dry Run', className: 'bg-amber-100 text-amber-700' },
+    SYNCED: { label: 'Tersinkron', className: 'bg-green-100 text-green-700' },
+}
+
+// Mirror mobile NooDetailScreen's local SUB_GROUP_LABELS/PKP_STATUS_LABELS.
+const SUB_GROUP_LABELS: Record<string, string> = {
+    RITEL: 'Ritel',
+    GROSIR: 'Grosir',
+    N_USER: 'N User',
+    NKA: 'NKA',
+    LKA: 'LKA',
+}
+
+const PKP_STATUS_LABELS: Record<string, string> = {
+    PKP: 'PKP',
+    NON_PKP: 'NON PKP',
+}
+
+// Status di mana NOO sudah diputuskan (disetujui) -- credit/commitment limit
+// baru relevan & terisi di backend setelah titik ini (mirror mobile
+// NooDetailScreen's DECIDED_STATUSES). PENDING_APPROVAL sengaja TIDAK
+// termasuk: limit-nya ditampilkan lewat input, bukan baris read-only.
+const DECIDED_STATUSES = ['SYNCING', 'SYNC_FAILED', 'DRY_RUN', 'SYNCED']
+
+function InfoRow({ label, value }: { label: string; value: string | null | undefined }) {
+    if (!value) return null
+
+    return (
+        <div className="flex justify-between py-2 border-b border-slate-100 last:border-0">
+            <span className="text-slate-500">{label}</span>
+            <span className="font-medium text-slate-900 text-right max-w-[60%]">{value}</span>
+        </div>
+    )
+}
+
+export default function NooDetailPage() {
+    const params = useParams()
+    const router = useRouter()
+
+    const [noo, setNoo] = useState<any>(null)
+    const [loading, setLoading] = useState(true)
+    const [notFound, setNotFound] = useState(false)
+
+    const [creditLine, setCreditLine] = useState('')
+    const [debtLine, setDebtLine] = useState('')
+
+    const [showRejectInput, setShowRejectInput] = useState(false)
+    const [reason, setReason] = useState('')
+
+    const [deciding, setDeciding] = useState(false)
+    const [activeAction, setActiveAction] = useState<'approve' | 'reject' | null>(null)
+    const [decideError, setDecideError] = useState<string | null>(null)
+    const [sapSyncResult, setSapSyncResult] = useState<any>(null)
+
+    const fetchNoo = async () => {
+        const token = getToken()
+
+        const res = await fetch(`${API_BASE_URL}/noo/${params.id}`, {
+            headers: { Authorization: `Bearer ${token}` }
+        })
+
+        if (!res.ok) {
+            setNotFound(true)
+            setLoading(false)
+            return
+        }
+
+        const data = await res.json()
+
+        setNoo(data)
+        setLoading(false)
+    }
+
+    useEffect(() => {
+        if (params.id) {
+            fetchNoo()
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [params.id])
+
+    const handleApprove = async () => {
+        // Disable keduanya (Setujui & Kirim Penolakan berbagi `deciding`)
+        // SEBELUM request berangkat -- mencegah klik dobel (brief Step 3).
+        setDeciding(true)
+        setActiveAction('approve')
+        setDecideError(null)
+
+        const token = getToken()
+
+        const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+            },
+            // Blank input -> 0, bukan NaN/undefined -- sama aturan dengan
+            // mobile NooDecideScreen's parseLimit("").
+            body: JSON.stringify({
+                action: 'APPROVE',
+                credit_line: creditLine.trim() === '' ? 0 : Number(creditLine),
+                debt_line: debtLine.trim() === '' ? 0 : Number(debtLine),
+            })
+        })
+
+        const data = await res.json().catch(() => ({}))
+
+        setDeciding(false)
+        setActiveAction(null)
+
+        if (!res.ok) {
+            if (res.status === 409) {
+                // NOO ini sudah diputuskan di tempat lain di antara load dan
+                // klik -- muat ulang supaya sap_sync_status ter-update
+                // (tidak lagi PENDING_APPROVAL -> tombol approve/reject
+                // hilang dengan sendirinya lewat `decidable` di bawah).
+                await fetchNoo()
+                return
+            }
+
+            // Pesan backend ASLI (mis. "channel belum dipetakan ke SAP,
+            // hubungi admin" dari resolveSapRefs) ditampilkan apa adanya --
+            // BUKAN diganti pesan generik.
+            setDecideError(data.message || 'Gagal memproses persetujuan.')
+            return
+        }
+
+        setSapSyncResult(data.sapSync)
+        await fetchNoo()
+    }
+
+    const handleReject = async () => {
+        if (!reason.trim()) {
+            setDecideError('Alasan penolakan wajib diisi.')
+            return
+        }
+
+        setDeciding(true)
+        setActiveAction('reject')
+        setDecideError(null)
+
+        const token = getToken()
+
+        const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+            },
+            body: JSON.stringify({ action: 'REJECT', reason: reason.trim() })
+        })
+
+        const data = await res.json().catch(() => ({}))
+
+        setDeciding(false)
+        setActiveAction(null)
+
+        if (!res.ok) {
+            if (res.status === 409) {
+                await fetchNoo()
+                return
+            }
+
+            setDecideError(data.message || 'Gagal memproses penolakan.')
+            return
+        }
+
+        await fetchNoo()
+    }
+
+    if (loading) {
+        return (
+            <div className="max-w-5xl mx-auto p-6">
+                <div className="bg-white rounded-3xl shadow-xl p-8">
+                    Loading...
+                </div>
+            </div>
+        )
+    }
+
+    if (notFound || !noo) {
+        return (
+            <div className="max-w-5xl mx-auto p-6">
+                <div className="bg-white rounded-3xl shadow-xl p-8">
+                    <p className="text-slate-500">New Outlet Order tidak ditemukan.</p>
+                    <button
+                        onClick={() => router.push('/noo')}
+                        className="mt-4 border border-slate-300 px-4 py-2 rounded-xl"
+                    >
+                        Kembali
+                    </button>
+                </div>
+            </div>
+        )
+    }
+
+    const badge = STATUS_BADGE[noo.sap_sync_status] ?? {
+        label: noo.sap_sync_status,
+        className: 'bg-slate-100 text-slate-500',
+    }
+
+    const decidable = noo.sap_sync_status === 'PENDING_APPROVAL'
+    const decided = DECIDED_STATUSES.includes(noo.sap_sync_status)
+    const photoUrl = resolvePhotoUrl(noo.noo_photo_url)
+
+    return (
+        <div className="max-w-5xl mx-auto p-6">
+
+            <div className="mb-6 flex items-start justify-between">
+                <div>
+                    <h1 className="text-4xl font-bold text-black">🏬 {noo.name}</h1>
+                    <p className="text-slate-500 mt-2">{noo.code}</p>
+                </div>
+                <span className={`px-3 py-2 rounded-full text-sm font-semibold ${badge.className}`}>
+                    {badge.label}
+                </span>
+            </div>
+
+            {photoUrl && (
+                <div className="bg-white rounded-3xl shadow-lg p-6 mb-6">
+                    <img
+                        src={photoUrl}
+                        alt="Foto toko"
+                        className="w-full max-h-96 object-contain rounded-2xl"
+                    />
+                </div>
+            )}
+
+            <div className="bg-white rounded-3xl shadow-lg p-6 mb-6">
+                <h2 className="text-lg font-bold text-slate-900 mb-4">Identitas</h2>
+                <InfoRow label="Area" value={noo.Area?.name} />
+                <InfoRow label="Channel" value={noo.Channel?.name} />
+                <InfoRow label="Grup" value={noo.CustomerGroup?.name} />
+                <InfoRow label="Class" value={noo.Class?.name} />
+                <InfoRow label="Alamat" value={noo.address} />
+                <InfoRow label="Pemilik" value={noo.owner_name} />
+                <InfoRow label="Telepon" value={noo.phone} />
+                <InfoRow label="Kelurahan" value={noo.kelurahan} />
+                <InfoRow label="Kecamatan" value={noo.kecamatan} />
+                <InfoRow label="Kabupaten" value={noo.kabupaten} />
+                <InfoRow label="Diajukan Oleh" value={noo.NooSubmittedBy?.name} />
+                <InfoRow
+                    label="Tanggal Diajukan"
+                    value={noo.noo_submitted_at ? new Date(noo.noo_submitted_at).toLocaleString('id-ID') : null}
+                />
+                {noo.noo_decided_at && (
+                    <InfoRow
+                        label="Diputuskan Oleh"
+                        value={`${noo.NooDecidedBy?.name ?? '-'} pada ${new Date(noo.noo_decided_at).toLocaleString('id-ID')}`}
+                    />
+                )}
+            </div>
+
+            <div className="bg-white rounded-3xl shadow-lg p-6 mb-6">
+                <h2 className="text-lg font-bold text-slate-900 mb-4">Klasifikasi & Komersial</h2>
+                <InfoRow label="Cabang" value={noo.branch} />
+                <InfoRow
+                    label="Sub Group"
+                    value={noo.sub_group ? SUB_GROUP_LABELS[noo.sub_group] ?? noo.sub_group : null}
+                />
+                <InfoRow label="Termin Pembayaran" value={noo.PaymentTerms?.name} />
+                {decided && (
+                    <>
+                        <InfoRow label="Credit Limit" value={Number(noo.credit_line).toLocaleString('id-ID')} />
+                        <InfoRow label="Commitment Limit" value={Number(noo.debt_line).toLocaleString('id-ID')} />
+                    </>
+                )}
+                {noo.card_code && <InfoRow label="Card Code SAP" value={noo.card_code} />}
+            </div>
+
+            <div className="bg-white rounded-3xl shadow-lg p-6 mb-6">
+                <h2 className="text-lg font-bold text-slate-900 mb-4">Data Pajak</h2>
+                <InfoRow
+                    label="Status PKP"
+                    value={noo.pkp_status ? PKP_STATUS_LABELS[noo.pkp_status] ?? noo.pkp_status : null}
+                />
+                <InfoRow label="NIK" value={noo.nik} />
+                <InfoRow label="Nomor NPWP" value={noo.npwp_number} />
+                <InfoRow label="Nama NPWP" value={noo.npwp_nama} />
+                <InfoRow label="Alamat NPWP" value={noo.npwp_alamat} />
+            </div>
+
+            {noo.sap_sync_status === 'REJECTED' && noo.noo_rejected_reason && (
+                <div className="bg-white rounded-3xl shadow-lg p-6 mb-6">
+                    <h2 className="text-lg font-bold text-slate-900 mb-4">Alasan Penolakan</h2>
+                    <p className="text-slate-700">{noo.noo_rejected_reason}</p>
+                </div>
+            )}
+
+            {sapSyncResult && (
+                <div
+                    className={`rounded-3xl shadow-lg p-6 mb-6 ${
+                        sapSyncResult.status === 'SYNC_FAILED' ? 'bg-red-50' : 'bg-green-50'
+                    }`}
+                >
+                    <h2 className="text-lg font-bold text-slate-900 mb-2">Hasil Sinkron SAP</h2>
+                    <p className="font-semibold">
+                        {STATUS_BADGE[sapSyncResult.status]?.label ?? sapSyncResult.status}
+                    </p>
+                    {sapSyncResult.error && (
+                        <p className="text-red-700 mt-2">{sapSyncResult.error}</p>
+                    )}
+                    {sapSyncResult.requestId && (
+                        <p className="text-slate-400 text-xs mt-2">Request ID: {sapSyncResult.requestId}</p>
+                    )}
+                </div>
+            )}
+
+            {decideError && (
+                <div className="bg-red-50 text-red-700 rounded-2xl p-4 mb-6 shadow">
+                    {decideError}
+                </div>
+            )}
+
+            {decidable && (
+                <div className="bg-white rounded-3xl shadow-lg p-6">
+                    <h2 className="text-lg font-bold text-slate-900 mb-4">Keputusan</h2>
+
+                    <div className="grid md:grid-cols-2 gap-5 mb-6">
+                        <div>
+                            <label className="font-medium">Credit Limit</label>
+                            <input
+                                type="number"
+                                min={0}
+                                value={creditLine}
+                                onChange={(e) => setCreditLine(e.target.value)}
+                                disabled={deciding}
+                                placeholder="0"
+                                className="w-full border rounded-2xl px-4 py-3 mt-2"
+                            />
+                        </div>
+
+                        <div>
+                            <label className="font-medium">Commitment Limit</label>
+                            <input
+                                type="number"
+                                min={0}
+                                value={debtLine}
+                                onChange={(e) => setDebtLine(e.target.value)}
+                                disabled={deciding}
+                                placeholder="0"
+                                className="w-full border rounded-2xl px-4 py-3 mt-2"
+                            />
+                        </div>
+                    </div>
+
+                    <div className="flex gap-3">
+                        <button
+                            onClick={handleApprove}
+                            disabled={deciding}
+                            className="flex-1 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-400 text-white px-8 py-4 rounded-2xl font-semibold"
+                        >
+                            {deciding && activeAction === 'approve' ? 'Memproses...' : '✅ Setujui'}
+                        </button>
+
+                        <button
+                            onClick={() => setShowRejectInput((prev) => !prev)}
+                            disabled={deciding}
+                            className="flex-1 border border-slate-300 disabled:opacity-40 px-8 py-4 rounded-2xl font-semibold"
+                        >
+                            ❌ Tolak
+                        </button>
+                    </div>
+
+                    {showRejectInput && (
+                        <div className="mt-6">
+                            <label className="font-medium">Alasan Penolakan</label>
+                            <textarea
+                                value={reason}
+                                onChange={(e) => setReason(e.target.value)}
+                                disabled={deciding}
+                                rows={4}
+                                className="w-full border rounded-2xl px-4 py-3 mt-2"
+                            />
+                            <button
+                                onClick={handleReject}
+                                disabled={deciding}
+                                className="mt-4 bg-red-600 hover:bg-red-700 disabled:bg-slate-400 text-white px-8 py-4 rounded-2xl font-semibold"
+                            >
+                                {deciding && activeAction === 'reject' ? 'Memproses...' : 'Kirim Penolakan'}
+                            </button>
+                        </div>
+                    )}
+                </div>
+            )}
+
+        </div>
+    )
+}
