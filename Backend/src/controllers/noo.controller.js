@@ -1739,6 +1739,25 @@ async (req, res) => {
 
         // action === 'APPROVE'
         //
+        // Kredit/piutang limit (credit_line/debt_line): opsional, default 0,
+        // divalidasi DI SINI -- SEBELUM transaksi pertama dibuka sama sekali
+        // -- sama gaya pesan error dengan pengecekan action di atas (brief
+        // Task 6). Nilai tak terisi (undefined) default 0; kalau diisi,
+        // harus angka finite >= 0.
+        const { credit_line: creditLineRaw, debt_line: debtLineRaw } = req.body || {}
+
+        const creditLine = creditLineRaw === undefined ? 0 : Number(creditLineRaw)
+
+        if (!Number.isFinite(creditLine) || creditLine < 0) {
+            return sendError(res, 400, 'credit_line harus angka >= 0.')
+        }
+
+        const debtLine = debtLineRaw === undefined ? 0 : Number(debtLineRaw)
+
+        if (!Number.isFinite(debtLine) || debtLine < 0) {
+            return sendError(res, 400, 'debt_line harus angka >= 0.')
+        }
+
         // TRANSAKSI PERTAMA: row-lock, validasi akses + state + pemetaan
         // SAP, transisi ke SYNCING, COMMIT (lepas lock) -- SEBELUM
         // panggilan gateway, persis spec: bukan satu transaksi besar yang
@@ -1792,6 +1811,8 @@ async (req, res) => {
                         noo_sync_started_at: new Date(),
                         noo_decided_by: req.user.id,
                         noo_decided_at: new Date(),
+                        credit_line: creditLine,
+                        debt_line: debtLine,
                     },
                     { transaction: t }
                 )

@@ -4,6 +4,7 @@ const {
   create,
   getAll,
   getById,
+  decide,
   buildBusinessPartnerPayload,
   buildIdempotencyKey,
   validateNooExpansionFields,
@@ -15,6 +16,11 @@ const {
   __idtkuFor: idtkuFor,
 } = require('../../src/controllers/noo.controller')
 const Customer = require('../../src/models/customer.model')
+const Channel = require('../../src/models/channel.model')
+const Area = require('../../src/models/area.model')
+const CustomerGroup = require('../../src/models/customerGroup.model')
+const User = require('../../src/models/user.model')
+const PaymentTerms = require('../../src/models/paymentTerms.model')
 const NooSyncLog = require('../../src/models/nooSyncLog.model')
 const db = require('../../src/config/database')
 const { generateCandidateCardCode } = require('../../src/utils/sapCardCode.util')
@@ -1056,6 +1062,169 @@ describe('POST /api/noo -- foto wajib (unit, DB-free)', () => {
     await create(req, res)
 
     assert.strictEqual(res.statusCode, 403)
+  })
+
+})
+
+// Brief Task 6: credit_line/debt_line, dibaca HANYA saat action === 'APPROVE',
+// divalidasi SEBELUM transaksi pertama dibuka sama sekali.
+describe('POST /noo/:id/decide -- validasi credit_line/debt_line (unit, DB-free)', () => {
+
+  // role ADMINISTRATOR: lolos gerbang PLAN_WRITER_ROLES DAN termasuk
+  // UNRESTRICTED_ROLES -- resolveSubordinateUserIds pulang null TANPA
+  // query apa pun (lihat access.util.js). Jadi request di bawah ini
+  // berhenti persis di validasi credit_line/debt_line, SEBELUM baris kode
+  // mana pun yang menyentuh Customer/db.transaction/model lain dieksekusi
+  // -- genuin DB-free, bukan cuma "kebetulan tidak dicek".
+  const reqApprove = (patch = {}) => ({
+    params: { id: 1 },
+    user: { id: 1, role: 'ADMINISTRATOR' },
+    body: { action: 'APPROVE', ...patch },
+  })
+
+  test('credit_line negatif -> 400', async () => {
+    const res = buatRes()
+
+    await decide(reqApprove({ credit_line: -1 }), res)
+
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
+    assert.match(res.body.message, /credit_line/)
+  })
+
+  test('debt_line negatif -> 400', async () => {
+    const res = buatRes()
+
+    await decide(reqApprove({ debt_line: -1 }), res)
+
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
+    assert.match(res.body.message, /debt_line/)
+  })
+
+  test('credit_line bukan angka -> 400', async () => {
+    const res = buatRes()
+
+    await decide(reqApprove({ credit_line: 'abc' }), res)
+
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
+    assert.match(res.body.message, /credit_line/)
+  })
+
+  test('debt_line bukan angka -> 400', async () => {
+    const res = buatRes()
+
+    await decide(reqApprove({ debt_line: 'abc' }), res)
+
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(res.body))
+    assert.match(res.body.message, /debt_line/)
+  })
+
+})
+
+// Brief Task 6: credit_line/debt_line harus TERSIMPAN di baris customer
+// lewat exports.decide (APPROVE) sungguhan -- bukan cuma lewat fungsi
+// murni terpisah, karena brief minta nilainya masuk ke customer.update()
+// yang sudah ada. Supaya tetap DB-free (dan TIDAK PERNAH menyentuh
+// gateway SAP sungguhan -- lihat catatan di tests/e2e/noo-decide.test.js
+// soal kenapa itu sengaja dihindari), SELURUH rantai Sequelize/fetch
+// di-mock: db.transaction memanggil langsung kerja-nya dengan transaksi
+// palsu, Customer.findByPk mengembalikan SATU objek baris yang sama
+// (supaya mutasi customer.update() di transaksi pertama "terlihat" oleh
+// transaksi kedua, persis seperti baris sungguhan), dan fetch SELALU throw
+// di langkah POST -- jalur errJaringan yang sudah terbukti deterministik
+// di describe('jalankanSinkronKeSap', ...) di atas, finalStatus
+// SYNC_FAILED tapi HTTP tetap 200 (bentukResponseSinkron). credit_line/
+// debt_line HANYA ditulis sekali, di transaksi pertama -- tidak pernah
+// disentuh tulisHasilSinkron (transaksi kedua) -- jadi nilainya di baris
+// palsu ini membuktikan persis yang diminta brief: default 0 kalau tak
+// diisi, persis nilai yang dikirim kalau diisi.
+describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (unit, full-mock, no real DB/gateway)', () => {
+
+  const fakeT = () => ({
+    LOCK: { UPDATE: 'UPDATE' },
+    finished: false,
+    sequelize: { query: async () => {} },
+  })
+
+  const baseCustomerRow = () => {
+    const row = {
+      id: 1,
+      name: 'TOKO A',
+      address: 'JL A',
+      phone: '0812',
+      card_code: 'ABCJKT001',
+      channel_id: 1,
+      area_id: 1,
+      customer_group_id: 1,
+      payment_term_id: 1,
+      noo_submitted_by: 7,
+      noo_sync_attempts: 0,
+      sap_sync_status: 'PENDING_APPROVAL',
+      // SENGAJA bukan 0 di sini -- supaya tes "default 0" di bawah
+      // benar-benar membuktikan customer.update() MENULIS 0, bukan cuma
+      // kebetulan nilai awalnya sudah 0 dan tidak tersentuh sama sekali.
+      credit_line: 999999,
+      debt_line: 888888,
+    }
+    row.update = async (patch) => { Object.assign(row, patch) }
+    return row
+  }
+
+  const pasangMocks = (t, customerRow) => {
+    t.mock.method(db, 'transaction', async (fn) => fn(fakeT()))
+    t.mock.method(Customer, 'findByPk', async () => customerRow)
+    t.mock.method(Channel, 'findByPk', async () => ({ code: 'GT', sap_group_code: 102 }))
+    t.mock.method(Area, 'findByPk', async () => ({ code: 'JKT' }))
+    t.mock.method(CustomerGroup, 'findByPk', async () => ({ code: 'REG' }))
+    t.mock.method(User, 'findByPk', async () => ({ sap_slpcode: 'S001' }))
+    t.mock.method(PaymentTerms, 'findByPk', async () => ({ group_num: 1 }))
+    t.mock.method(NooSyncLog, 'findAll', async () => [])
+    t.mock.method(NooSyncLog, 'create', async (data) => data)
+    t.mock.method(db, 'query', async () => [{ maxSuffix: 0 }])
+    t.mock.method(Customer, 'update', async () => [1])
+    // attempt === 1 -> ownership check (GET) tidak dipanggil sama sekali
+    // (lihat tes "attempt === 1" di describe jalankanSinkronKeSap di
+    // atas); POST SELALU throw -> errJaringan -> SYNC_FAILED, deterministik,
+    // tanpa menyentuh gateway sungguhan sama sekali.
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      if (opts.method === 'GET') {
+        return new Response(JSON.stringify({ code: 'NOT_FOUND' }), { status: 404 })
+      }
+      throw new Error('ECONNREFUSED')
+    })
+  }
+
+  test('tanpa credit_line/debt_line -> default 0, tersimpan di baris customer', async (t) => {
+    const customerRow = baseCustomerRow()
+    pasangMocks(t, customerRow)
+    const res = buatRes()
+
+    await decide(
+      { params: { id: 1 }, user: { id: 99, role: 'ADMINISTRATOR' }, body: { action: 'APPROVE' } },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(customerRow.credit_line, 0)
+    assert.strictEqual(customerRow.debt_line, 0)
+  })
+
+  test('credit_line/debt_line positif -> tersimpan persis sesuai input', async (t) => {
+    const customerRow = baseCustomerRow()
+    pasangMocks(t, customerRow)
+    const res = buatRes()
+
+    await decide(
+      {
+        params: { id: 1 },
+        user: { id: 99, role: 'ADMINISTRATOR' },
+        body: { action: 'APPROVE', credit_line: 5000000, debt_line: 1000000 },
+      },
+      res
+    )
+
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
+    assert.strictEqual(customerRow.credit_line, 5000000)
+    assert.strictEqual(customerRow.debt_line, 1000000)
   })
 
 })
