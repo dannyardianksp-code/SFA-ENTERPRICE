@@ -36,6 +36,35 @@ const PKP_STATUS_LABELS: Record<string, string> = {
 // termasuk: limit-nya ditampilkan lewat input, bukan baris read-only.
 const DECIDED_STATUSES = ['SYNCING', 'SYNC_FAILED', 'DRY_RUN', 'SYNCED']
 
+// Ported logic (not imported -- mobile and web are separate apps) from
+// mobile's parseLimit, read-only reference at
+// D:/PROJECT1/SFA/mobile/src/modules/noo/utils/noo-form.util.ts. String
+// kosong = default 0 (sengaja, bukan input tidak valid). Pemisah ribuan
+// ala Indonesia ("." atau ",") diterima selama konsisten mengelompokkan 3
+// digit -- selain itu (huruf, minus, campuran pemisah, pengelompokan
+// ganjil) dianggap tidak valid (null) supaya nilai mentah yang salah
+// ketik tidak diam-diam terkirim sebagai angka yang salah ke SAP. Dipakai
+// dengan <input type="text"> (BUKAN type="number"): browser native
+// number input diam-diam membuang titik/koma pemisah ribuan sebelum
+// React sempat membacanya.
+function parseLimit(raw: string): number | null {
+    const trimmed = raw.trim()
+
+    if (trimmed === '') return 0
+
+    if (/^\d+$/.test(trimmed)) return Number(trimmed)
+
+    if (/^\d{1,3}(\.\d{3})+$/.test(trimmed)) {
+        return Number(trimmed.replace(/\./g, ''))
+    }
+
+    if (/^\d{1,3}(,\d{3})+$/.test(trimmed)) {
+        return Number(trimmed.replace(/,/g, ''))
+    }
+
+    return null
+}
+
 function InfoRow({ label, value }: { label: string; value: string | null | undefined }) {
     if (!value) return null
 
@@ -57,6 +86,8 @@ export default function NooDetailPage() {
 
     const [creditLine, setCreditLine] = useState('')
     const [debtLine, setDebtLine] = useState('')
+    const [creditLineError, setCreditLineError] = useState<string | null>(null)
+    const [debtLineError, setDebtLineError] = useState<string | null>(null)
 
     const [showRejectInput, setShowRejectInput] = useState(false)
     const [reason, setReason] = useState('')
@@ -92,54 +123,82 @@ export default function NooDetailPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [params.id])
 
+    // Dipakai KEDUA jalur decide (409 ATAUPUN sukses) untuk memuat ulang
+    // baris sebelum tombol approve/reject dibuka lagi -- fetchNoo() sendiri
+    // bisa throw (network gagal/JSON rusak), dan kegagalan itu TIDAK BOLEH
+    // membiarkan tombol diam-diam aktif lagi dengan data basi tanpa pesan
+    // apa pun (Important 1 review).
+    const reloadAfterDecide = async () => {
+        try {
+            await fetchNoo()
+        } catch {
+            setDecideError('Gagal memuat ulang, muat ulang halaman.')
+        }
+    }
+
     const handleApprove = async () => {
+        const parsedCreditLine = parseLimit(creditLine)
+        const parsedDebtLine = parseLimit(debtLine)
+
+        setCreditLineError(parsedCreditLine === null ? 'Format angka tidak valid' : null)
+        setDebtLineError(parsedDebtLine === null ? 'Format angka tidak valid' : null)
+
+        if (parsedCreditLine === null || parsedDebtLine === null) return
+
         // Disable keduanya (Setujui & Kirim Penolakan berbagi `deciding`)
         // SEBELUM request berangkat -- mencegah klik dobel (brief Step 3).
+        // Dibersihkan di `finally`, SETELAH reloadAfterDecide selesai --
+        // bukan segera sesudah response decide -- supaya tombol tidak
+        // sempat aktif lagi dengan `noo` yang masih status lama selama
+        // GET /noo/:id berjalan (Important 1 review).
         setDeciding(true)
         setActiveAction('approve')
         setDecideError(null)
 
-        const token = getToken()
+        try {
 
-        const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`
-            },
-            // Blank input -> 0, bukan NaN/undefined -- sama aturan dengan
-            // mobile NooDecideScreen's parseLimit("").
-            body: JSON.stringify({
-                action: 'APPROVE',
-                credit_line: creditLine.trim() === '' ? 0 : Number(creditLine),
-                debt_line: debtLine.trim() === '' ? 0 : Number(debtLine),
+            const token = getToken()
+
+            const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`
+                },
+                body: JSON.stringify({
+                    action: 'APPROVE',
+                    credit_line: parsedCreditLine,
+                    debt_line: parsedDebtLine,
+                })
             })
-        })
 
-        const data = await res.json().catch(() => ({}))
+            const data = await res.json().catch(() => ({}))
 
-        setDeciding(false)
-        setActiveAction(null)
+            if (!res.ok) {
+                if (res.status === 409) {
+                    // NOO ini sudah diputuskan di tempat lain di antara load
+                    // dan klik -- muat ulang supaya sap_sync_status
+                    // ter-update (tidak lagi PENDING_APPROVAL -> tombol
+                    // approve/reject hilang dengan sendirinya lewat
+                    // `decidable` di bawah).
+                    await reloadAfterDecide()
+                    return
+                }
 
-        if (!res.ok) {
-            if (res.status === 409) {
-                // NOO ini sudah diputuskan di tempat lain di antara load dan
-                // klik -- muat ulang supaya sap_sync_status ter-update
-                // (tidak lagi PENDING_APPROVAL -> tombol approve/reject
-                // hilang dengan sendirinya lewat `decidable` di bawah).
-                await fetchNoo()
+                // Pesan backend ASLI (mis. "channel belum dipetakan ke SAP,
+                // hubungi admin" dari resolveSapRefs) ditampilkan apa adanya
+                // -- BUKAN diganti pesan generik.
+                setDecideError(data.message || 'Gagal memproses persetujuan.')
                 return
             }
 
-            // Pesan backend ASLI (mis. "channel belum dipetakan ke SAP,
-            // hubungi admin" dari resolveSapRefs) ditampilkan apa adanya --
-            // BUKAN diganti pesan generik.
-            setDecideError(data.message || 'Gagal memproses persetujuan.')
-            return
-        }
+            setSapSyncResult(data.sapSync)
+            await reloadAfterDecide()
 
-        setSapSyncResult(data.sapSync)
-        await fetchNoo()
+        } finally {
+            setDeciding(false)
+            setActiveAction(null)
+        }
     }
 
     const handleReject = async () => {
@@ -152,33 +211,37 @@ export default function NooDetailPage() {
         setActiveAction('reject')
         setDecideError(null)
 
-        const token = getToken()
+        try {
 
-        const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`
-            },
-            body: JSON.stringify({ action: 'REJECT', reason: reason.trim() })
-        })
+            const token = getToken()
 
-        const data = await res.json().catch(() => ({}))
+            const res = await fetch(`${API_BASE_URL}/noo/${params.id}/decide`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`
+                },
+                body: JSON.stringify({ action: 'REJECT', reason: reason.trim() })
+            })
 
-        setDeciding(false)
-        setActiveAction(null)
+            const data = await res.json().catch(() => ({}))
 
-        if (!res.ok) {
-            if (res.status === 409) {
-                await fetchNoo()
+            if (!res.ok) {
+                if (res.status === 409) {
+                    await reloadAfterDecide()
+                    return
+                }
+
+                setDecideError(data.message || 'Gagal memproses penolakan.')
                 return
             }
 
-            setDecideError(data.message || 'Gagal memproses penolakan.')
-            return
-        }
+            await reloadAfterDecide()
 
-        await fetchNoo()
+        } finally {
+            setDeciding(false)
+            setActiveAction(null)
+        }
     }
 
     if (loading) {
@@ -333,27 +396,39 @@ export default function NooDetailPage() {
                         <div>
                             <label className="font-medium">Credit Limit</label>
                             <input
-                                type="number"
-                                min={0}
+                                type="text"
+                                inputMode="numeric"
                                 value={creditLine}
-                                onChange={(e) => setCreditLine(e.target.value)}
+                                onChange={(e) => {
+                                    setCreditLine(e.target.value)
+                                    if (creditLineError) setCreditLineError(null)
+                                }}
                                 disabled={deciding}
                                 placeholder="0"
                                 className="w-full border rounded-2xl px-4 py-3 mt-2"
                             />
+                            {creditLineError && (
+                                <p className="text-red-600 text-sm mt-1">{creditLineError}</p>
+                            )}
                         </div>
 
                         <div>
                             <label className="font-medium">Commitment Limit</label>
                             <input
-                                type="number"
-                                min={0}
+                                type="text"
+                                inputMode="numeric"
                                 value={debtLine}
-                                onChange={(e) => setDebtLine(e.target.value)}
+                                onChange={(e) => {
+                                    setDebtLine(e.target.value)
+                                    if (debtLineError) setDebtLineError(null)
+                                }}
                                 disabled={deciding}
                                 placeholder="0"
                                 className="w-full border rounded-2xl px-4 py-3 mt-2"
                             />
+                            {debtLineError && (
+                                <p className="text-red-600 text-sm mt-1">{debtLineError}</p>
+                            )}
                         </div>
                     </div>
 
