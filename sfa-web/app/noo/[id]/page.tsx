@@ -98,6 +98,9 @@ export default function NooDetailPage() {
     const [decideError, setDecideError] = useState<string | null>(null)
     const [sapSyncResult, setSapSyncResult] = useState<any>(null)
 
+    const [retrying, setRetrying] = useState(false)
+    const [retryError, setRetryError] = useState<string | null>(null)
+
     const fetchNoo = async () => {
         const token = getToken()
 
@@ -300,6 +303,57 @@ export default function NooDetailPage() {
         }
     }
 
+    // POST /noo/:id/retry-sync -- hanya SYNC_FAILED/DRY_RUN (backend
+    // sendiri yang menolak status lain lewat 409). Sama pola try/catch/
+    // finally dengan handleApprove/handleReject: network/parse failure
+    // dan status >= 500 keduanya memuat ulang baris supaya UI tidak
+    // nyangkut di status lama tanpa pesan.
+    const handleRetry = async () => {
+        setRetrying(true)
+        setRetryError(null)
+
+        try {
+
+            let res: Response
+            let data: any
+
+            try {
+                const token = getToken()
+
+                res = await fetch(`${API_BASE_URL}/noo/${params.id}/retry-sync`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` }
+                })
+
+                data = await res.json().catch(() => ({}))
+            } catch {
+                setRetryError('Hasil tidak diketahui (koneksi terputus) -- data dimuat ulang, periksa status.')
+                await reloadAfterDecide()
+                return
+            }
+
+            if (!res.ok) {
+                if (res.status === 409) {
+                    await reloadAfterDecide()
+                    return
+                }
+
+                setRetryError(data.message || 'Gagal menyinkron ulang.')
+
+                if (res.status >= 500) {
+                    await reloadAfterDecide()
+                }
+                return
+            }
+
+            setSapSyncResult(data.sapSync)
+            await reloadAfterDecide()
+
+        } finally {
+            setRetrying(false)
+        }
+    }
+
     if (loading) {
         return (
             <div className="max-w-5xl mx-auto p-6">
@@ -338,6 +392,20 @@ export default function NooDetailPage() {
     const decidable = noo.sap_sync_status === 'PENDING_APPROVAL'
     const decided = DECIDED_STATUSES.includes(noo.sap_sync_status)
     const photoUrl = resolvePhotoUrl(noo.noo_photo_url)
+
+    // sapSyncResult cuma ada SELAMA sesi ini (hasil transient dari approve/
+    // retry barusan). Reopen halaman ini (atau refresh) kehilangan itu --
+    // tanpa fallback ini, SYNC_FAILED/DRY_RUN yang dibuka ulang tidak
+    // menampilkan kartu hasil sama sekali, padahal alasannya (sap_sync_message,
+    // backend) sudah tersedia lewat GET /noo/:id. Mirror pola yang sama
+    // dengan mobile NooDetailScreen's `sapSync` derivation.
+    const sapSync =
+        sapSyncResult ??
+        (noo.sap_sync_status === 'SYNC_FAILED' || noo.sap_sync_status === 'DRY_RUN'
+            ? { status: noo.sap_sync_status, error: noo.sap_sync_message ?? null, requestId: null }
+            : null)
+
+    const canRetry = sapSync?.status === 'SYNC_FAILED' || sapSync?.status === 'DRY_RUN'
 
     return (
         <div className="max-w-5xl mx-auto p-6">
@@ -423,29 +491,43 @@ export default function NooDetailPage() {
                 </div>
             )}
 
-            {sapSyncResult && (
+            {sapSync && (
                 <div
                     className={`rounded-3xl shadow-lg p-6 mb-6 ${
-                        sapSyncResult.status === 'SYNCED'
+                        sapSync.status === 'SYNCED'
                             ? 'bg-green-50'
-                            : sapSyncResult.status === 'DRY_RUN'
+                            : sapSync.status === 'DRY_RUN'
                                 ? 'bg-amber-50'
                                 : 'bg-red-50'
                     }`}
                 >
                     <h2 className="text-lg font-bold text-slate-900 mb-2">Hasil Sinkron SAP</h2>
                     <p className="font-semibold">
-                        {sapSyncResult.status === 'SYNCED'
+                        {sapSync.status === 'SYNCED'
                             ? 'Tersinkron ke SAP'
-                            : sapSyncResult.status === 'DRY_RUN'
+                            : sapSync.status === 'DRY_RUN'
                                 ? 'Dry Run — belum tersinkron ke SAP'
-                                : STATUS_BADGE[sapSyncResult.status]?.label ?? sapSyncResult.status}
+                                : STATUS_BADGE[sapSync.status]?.label ?? sapSync.status}
                     </p>
-                    {sapSyncResult.error && (
-                        <p className="text-red-700 mt-2">{sapSyncResult.error}</p>
+                    {sapSync.error && (
+                        <p className="text-red-700 mt-2">{sapSync.error}</p>
                     )}
-                    {sapSyncResult.requestId && (
-                        <p className="text-slate-400 text-xs mt-2">Request ID: {sapSyncResult.requestId}</p>
+                    {sapSync.requestId && (
+                        <p className="text-slate-400 text-xs mt-2">Request ID: {sapSync.requestId}</p>
+                    )}
+
+                    {canRetry && (
+                        <button
+                            onClick={handleRetry}
+                            disabled={retrying}
+                            className="mt-4 bg-slate-800 hover:bg-slate-900 disabled:bg-slate-400 text-white px-6 py-3 rounded-2xl font-semibold"
+                        >
+                            {retrying ? 'Menyinkron ulang...' : '🔄 Coba Sinkron Lagi'}
+                        </button>
+                    )}
+
+                    {retryError && (
+                        <p className="text-red-700 mt-3 text-sm">{retryError}</p>
                     )}
                 </div>
             )}
