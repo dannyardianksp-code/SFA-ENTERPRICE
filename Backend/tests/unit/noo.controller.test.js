@@ -519,7 +519,7 @@ describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSink
     t.mock.method(Customer, 'update', async () => [1])
     t.mock.method(NooSyncLog, 'create', async () => ({}))
 
-    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 1 })
+    const kandidatHarapan = generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 1 })
 
     const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
 
@@ -556,8 +556,8 @@ describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSink
     // Kandidat index 1 (attempt urutan ke-2) DIANGGAP tertabrak index unik
     // lokal (updateCount === 1 di atas) -- harus SKIP ke index 2, bukan
     // melempar SequelizeUniqueConstraintError ke luar jalankanSinkronKeSap.
-    const kandidatYangDiskip = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 1 })
-    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 2 })
+    const kandidatYangDiskip = generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 1 })
+    const kandidatHarapan = generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 2 })
     assert.notStrictEqual(kandidatYangDiskip, kandidatHarapan, 'precondition tes: dua kandidat ini harus berbeda')
 
     const hasil = await jalankanSinkronKeSap(customer(), refs(), 1, aktor)
@@ -883,7 +883,7 @@ describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSink
     // counter ini independen. Kandidat berikutnya HARUS 003, bukan 001 (yang akan
     // regresi/mengulang suffix yang sudah pernah dipakai).
     const pelangganSuffix002 = { ...customer(), card_code: 'ABCJKT002' }
-    const kandidatHarapan = generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 2 })
+    const kandidatHarapan = generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 2 })
     assert.strictEqual(kandidatHarapan.slice(-3), '003', 'precondition tes: kandidat attempt-index 2 harus suffix 003')
 
     const hasil = await jalankanSinkronKeSap(pelangganSuffix002, refs(), 1, aktor)
@@ -1077,7 +1077,7 @@ describe('jalankanSinkronKeSap (private, diekspor test-only lewat __jalankanSink
     logs = []
     const { hasil } = await retryKenaCollision(t, { bp: BP_ASING, attemptAwal: 1 })
     assert.strictEqual(hasil.finalStatus, 'SYNCED')
-    assert.strictEqual(hasil.cardCode, generateCandidateCardCode({ storeName: 'TOKO A', areaCode: 'JKT', attempt: 4 }))
+    assert.strictEqual(hasil.cardCode, generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 4 }))
     assert.strictEqual(hasil.cardCode.slice(-3), '005')
   })
 
@@ -1371,7 +1371,7 @@ describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (
     })
   }
 
-  test('tanpa credit_line/debt_line -> default 0, tersimpan di baris customer', async (t) => {
+  test('tanpa credit_line/debt_line -> default credit_line 500000, debt_line 0, tersimpan di baris customer', async (t) => {
     const customerRow = baseCustomerRow()
     pasangMocks(t, customerRow)
     const res = buatRes()
@@ -1382,7 +1382,7 @@ describe('POST /noo/:id/decide -- credit_line/debt_line tersimpan pada APPROVE (
     )
 
     assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body))
-    assert.strictEqual(customerRow.credit_line, 0)
+    assert.strictEqual(customerRow.credit_line, 500000)
     assert.strictEqual(customerRow.debt_line, 0)
   })
 

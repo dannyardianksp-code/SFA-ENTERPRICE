@@ -3,28 +3,28 @@ const assert = require('node:assert')
 const { generateCandidateCardCode } = require('../../src/utils/sapCardCode.util')
 
 describe('generateCandidateCardCode', () => {
-  test('3 huruf dari nama toko + area + urutan 001 di attempt 0', () => {
+  test('channelCode + areaCode + urutan 001 di attempt 0', () => {
     assert.strictEqual(
-      generateCandidateCardCode({ storeName: 'WARUNG BUDI JAYA', areaCode: 'JKT', attempt: 0 }),
-      'BUDJKT001'
+      generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 0 }),
+      'GTJKT001'
     )
   })
-  test('skip kata umum TOKO/WARUNG/UD/CV/PT sebelum ambil 3 huruf', () => {
+  test('channelCode lain tetap dipakai apa adanya (tidak dari nama toko)', () => {
     assert.strictEqual(
-      generateCandidateCardCode({ storeName: 'TOKO SEJAHTERA', areaCode: 'BDG', attempt: 0 }),
-      'SEJBDG001'
+      generateCandidateCardCode({ channelCode: 'MT', areaCode: 'BDG', attempt: 0 }),
+      'MTBDG001'
     )
   })
   test('attempt naik -> urutan 3 digit naik', () => {
     assert.strictEqual(
-      generateCandidateCardCode({ storeName: 'BUDI JAYA', areaCode: 'JKT', attempt: 2 }),
-      'BUDJKT003'
+      generateCandidateCardCode({ channelCode: 'GT', areaCode: 'JKT', attempt: 2 }),
+      'GTJKT003'
     )
   })
-  test('nama toko kependekan (<3 huruf efektif) -> huruf dipad X', () => {
+  test('channelCode 3 huruf (IND) tidak dipotong/dipad', () => {
     assert.strictEqual(
-      generateCandidateCardCode({ storeName: 'CV AB', areaCode: 'JKT', attempt: 0 }),
-      'ABXJKT001'
+      generateCandidateCardCode({ channelCode: 'IND', areaCode: 'JKT', attempt: 0 }),
+      'INDJKT001'
     )
   })
 })

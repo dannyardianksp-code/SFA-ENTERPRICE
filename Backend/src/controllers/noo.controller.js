@@ -392,7 +392,7 @@ async (req, res) => {
         // KEDUANYA. Batas percobaannya hanya untuk balapan submit
         // bersamaan, bukan untuk menyisir nomor yang sudah terpakai.
         const prefixCardCode = cardCodePrefix({
-            storeName: values.name,
+            channelCode: channel.code,
             areaCode: area.code,
         })
 
@@ -411,7 +411,7 @@ async (req, res) => {
             // generateCandidateCardCode 0-based (attempt 0 -> ...001),
             // jadi nomor tertinggi N menghasilkan urutan N+1.
             const cardCode = generateCandidateCardCode({
-                storeName: values.name,
+                channelCode: channel.code,
                 areaCode: area.code,
                 attempt: await suffixCardCodeTertinggi(prefixCardCode),
             })
@@ -1208,7 +1208,7 @@ const jalankanSinkronKeSap = async (customer, refs, attemptAwal, aktor) => {
      */
     const bumpKeKandidatBerikutnya = async (attemptBaru) => {
 
-        const sumber = { storeName: customer.name, areaCode: refs.area.code }
+        const sumber = { channelCode: refs.channel.code, areaCode: refs.area.code }
         const prefix = cardCodePrefix(sumber)
 
         // Dari kode baris ini sendiri juga, bukan hanya hasil query --
@@ -1876,14 +1876,16 @@ async (req, res) => {
 
         // action === 'APPROVE'
         //
-        // Kredit/piutang limit (credit_line/debt_line): opsional, default 0,
+        // Kredit/piutang limit (credit_line/debt_line): opsional, default
+        // credit_line 500000 untuk NOO (nanti bisa diubah lewat menu ajukan
+        // limit kalau perlu diubah belakangan), debt_line default 0,
         // divalidasi DI SINI -- SEBELUM transaksi pertama dibuka sama sekali
         // -- sama gaya pesan error dengan pengecekan action di atas (brief
-        // Task 6). Nilai tak terisi (undefined) default 0; kalau diisi,
+        // Task 6). Nilai tak terisi (undefined) pakai default; kalau diisi,
         // harus angka finite >= 0.
         const { credit_line: creditLineRaw, debt_line: debtLineRaw } = req.body || {}
 
-        const creditLine = creditLineRaw === undefined ? 0 : Number(creditLineRaw)
+        const creditLine = creditLineRaw === undefined ? 500000 : Number(creditLineRaw)
 
         if (!Number.isFinite(creditLine) || creditLine < 0) {
             return sendError(res, 400, 'credit_line harus angka >= 0.')
